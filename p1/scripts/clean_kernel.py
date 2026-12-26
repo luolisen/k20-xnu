@@ -65,22 +65,7 @@ def wifi_input(stop):
         if f.is_file() and f.resolve()==f and digest(f)==wanted:return f
     raise RuntimeError('missing verified wireless input '+wanted)
 
-def tree(dest,stop):
-    check(dest.resolve()==dest and not dest.exists(),'clean output directory required')
-    dest.mkdir(mode=0o700)
-    with tempfile.TemporaryFile(dir=dest) as stream:
-        subprocess.run(['git','-C',S,'archive',BASE,'kernel','components','scripts','tools','xnu-env.sh','xnu-build.sh','xnuloader','xnu','wifi','userland'],stdout=stream,check=True)
-        stream.seek(0)
-        subprocess.run(['/usr/bin/tar','-xf','-','-C',dest],stdin=stream,check=True)
-    check(not (dest/'kernel/BUILD').exists() and not (dest/'build').exists(),'pre-existing build products')
-    with tempfile.TemporaryDirectory(dir=dest) as work:
-        overlays, touched=series['replay'](Path(work),stop)
-        check(len(overlays)==stop,'missing patch')
-        for name in sorted(touched):
-            if name.startswith('xnu-deps/'): continue
-            target=dest/name
-            check(target.resolve()==target and target.is_file(),'invalid patched file '+name)
-            shutil.copyfile(Path(work)/name,target)
+def install_includes(dest,stop):
     for folder,names in [('kernel/bsd/dev',('p1-hall.inc','p1-gsi.inc','p1-position.h','p1-lift.inc','p1-lift-gates.inc','p1-stroke.h','p1-pilot.inc','p1-wake.inc','p1-oem-pwm.inc','p1-travel.h','p1-travel.inc','p1-front-position.h','p1-front-preview.inc','p1-front-press.h','p1-front-watch.inc','p1-wave.inc','p1-field.inc','p1-loopback.inc','p1-hall-watch.inc','p1-ring.h','p1-channels.inc','p1-ipa-data.inc','p1-registration.h','p1-pdc.h','p1-pdc.inc','p1-pdc-watch.inc','p1-input-owner.h','p1-packet.h','p1-rssi.h','p1-join.h','p1-slim.inc','p1-ngd.inc','p1-tavil.inc','p1-codec-reset.inc','p1-codec-vote.inc','p1-wcd.inc','p1-tavil-tables.h','p1-tavil-tx.h','p1-pcm.inc','p1-amic.inc','p1-mic-device.inc','p1-mic-ring.h','p1-rsn-audit.h','p1-nfc.inc','p1-nci.inc','p1-nq-power.inc','p1-nq-poll.inc','p1-nci-state.h','p1-slpi-layout.h','p1-slpi-image.h','p1-slpi-survey.inc','p1-slpi-start.inc','p1-slpi-proxy.inc','p1-slpi-memory.h','p1-ssc-wire.h','p1-ssc-client.inc','p1-srpc-layout.h','p1-srpc-wire.h','p1-srpc-dma.inc','p1-srpc-client.inc','p1-sreg.h','p1-sfile.h','p1-sfile-service.inc','p1-motion.h','p1-motion-report.h','p1-motion-kernel.inc','p1-dsp-pair.h','p1-sensor-edge.c','p1-light.h','p1-light-kernel.inc','p1-loc-wire.h','p1-loc.inc','p1-loc-extra.h','p1-loc-batch.h','p1-gnss.h','p1-gnss.inc','p1-erm-imu.h','p1-erm-sensor.inc','p1-erm-worker.inc')),
                          ('kernel/osfmk/arm64',('p1-power.h',)),('xnuloader',series['COPY'])]:
         for name in names:
@@ -190,6 +175,24 @@ def tree(dest,stop):
             if name=='p1-registration.h' and stop<=64:source=ROOT/'p1/src/versions/064'/name
             check(source.resolve()==source and not (dest/folder/name).exists(),'include file collision')
             shutil.copyfile(source,dest/folder/name)
+
+def tree(dest,stop):
+    check(dest.resolve()==dest and not dest.exists(),'clean output directory required')
+    dest.mkdir(mode=0o700)
+    with tempfile.TemporaryFile(dir=dest) as stream:
+        subprocess.run(['git','-C',S,'archive',BASE,'kernel','components','scripts','tools','xnu-env.sh','xnu-build.sh','xnuloader','xnu','wifi','userland'],stdout=stream,check=True)
+        stream.seek(0)
+        subprocess.run(['/usr/bin/tar','-xf','-','-C',dest],stdin=stream,check=True)
+    check(not (dest/'kernel/BUILD').exists() and not (dest/'build').exists(),'pre-existing build products')
+    with tempfile.TemporaryDirectory(dir=dest) as work:
+        overlays, touched=series['replay'](Path(work),stop)
+        check(len(overlays)==stop,'missing patch')
+        for name in sorted(touched):
+            if name.startswith('xnu-deps/'): continue
+            target=dest/name
+            check(target.resolve()==target and target.is_file(),'invalid patched file '+name)
+            shutil.copyfile(Path(work)/name,target)
+    install_includes(dest,stop)
     # __FILE__ is present in hundreds of kernel assertions. Reproduce the
     # original path at compile time without editing a single linked byte.
     # Clang sanitizer location records bypass -ffile-prefix-map. Give the

@@ -8,8 +8,16 @@ test "$(git -C "$S" rev-parse HEAD)" = 56b4ec4368e3cdfc2131592796d379806f52b82d
 test "$(git -C "$W/src/helium" rev-parse HEAD)" = 57722468a3774e2ec60017705ec356ae9b31f40e
 cd "$C"
 python3 "$P1/scripts/cryptex.py"
-cp "$S/userland/build.sh" userland/build.sh
-patch --batch -p1 < "$P1/patches/004-ram-userland.patch"
+# Start with the pinned blob even when prepare_sources has already patched the checkout.
+git -C "$S" show HEAD:userland/build.sh > userland/build.sh
+patch --batch -F 0 -p1 < "$P1/patches/004-ram-userland.patch"
+python3 - "$P1" <<'VERIFY'
+import hashlib,json,pathlib,sys
+manifest=pathlib.Path(sys.argv[1]).parent/'evidence/p1/patch-series.json'
+expected=json.loads(manifest.read_bytes())['patched_files']['userland/build.sh']
+if hashlib.sha256(pathlib.Path('userland/build.sh').read_bytes()).hexdigest()!=expected:
+    raise SystemExit('Incorrect staged build script')
+VERIFY
 git -C "$W/src/helium" archive HEAD userland/var | /usr/bin/tar -xf -
 cp "$P1/src/rc-p1" "$P1/src/rc-jobs" userland/
 python3 - "$W/private/vendor" <<'PY'
