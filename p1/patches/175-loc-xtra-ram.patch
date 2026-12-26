@@ -1,0 +1,13 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -3760,7 +3760,10 @@
+ #define P1_LOC_QUERY_ORBITS 1
+ /* Match the verified SM8150 XTRA client and exclude invalid RF samples. */
+ #define P1_LOC_VENDOR_ORIGINS 1
++/* Only an explicitly requested low-power RAM trial can load verified orbit data. */
++#define P1_LOC_XTRA_RAM 1
+ #include "p1-loc.inc"
++#undef P1_LOC_XTRA_RAM
+ #undef P1_LOC_VENDOR_ORIGINS
+ #undef P1_LOC_QUERY_ORBITS
+ #undef P1_LOC_PERIODIC_SESSION

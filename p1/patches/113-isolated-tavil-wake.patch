@@ -1,0 +1,39 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -3307,7 +3307,7 @@
+ 	if (step == STEPS && dsp_started) {
+ 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+ 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
+-		if (p1_slim_mode == 6 && hakios_is_raphael()) p1_codec_supply_observe();
++		if (p1_slim_mode >= 6 && hakios_is_raphael()) p1_codec_supply_observe();
+ 		p1_slim_probe();
+ 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
+ 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, hakios.mic.c) */
+@@ -3339,7 +3339,7 @@
+ 	if (hakios_is_raphael()) {
+ 		aoss.size=0x1000;
+ 		uint32_t level = 0;
+-		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 6)
++		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 7)
+ 			p1_slim_mode = level;
+ 	}
+ 	if (last_step == 0) {
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1064,6 +1064,7 @@
+ #include "hakios.raphael-power.h"
+ 
+ static struct raphael_power_state raphael_camera_power;
++#include "p1-codec-vote.inc"
+ static uint32_t raphael_camera_power_address[4];
+ 
+ static bool
+@@ -1095,7 +1096,7 @@
+ 	if (!hakios_is_raphael() || !PE_parse_boot_argn("cam", &cam, sizeof(cam)) ||
+ 	    (cam != 3 && cam != 4 && cam != 5 && cam != 6 && cam != 7 && cam != 8 && cam != 9 && cam != 10)) return false;
+ 	lck_mtx_lock(&rpmh_lock);
+-	bool ok = !raphael_camera_power.active && !raphael_rpmh_faulted;
++	bool ok = !raphael_camera_power.active && !raphael_rpmh_faulted && !p1_codec_rail.held && !p1_codec_rail.dirty;
+ 	for (unsigned rail = 0; rail < 4 && ok; rail++) {
+ 		const struct cmd_db_entry *entry = rpmh_resource(raphael_power_rails[rail].name, 0);
+ 		ok = entry && ((entry->address >> 16) & 0xf) == 4 && !(entry->address & 0xff);

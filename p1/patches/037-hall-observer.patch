@@ -1,0 +1,64 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4262,6 +4262,9 @@
+ 	}
+ 	if (hakios_is_raphael()) {
+ 		if (level == 5) {
++			uint32_t hall = 0;
++			if (PE_parse_boot_argn("cam_hall", &hall, sizeof(hall)) && hall == 1)
++				p1_hall_inspect();
+ 			uint32_t front_probe = 0;
+ 			if (PE_parse_boot_argn("cam_front_probe", &front_probe, sizeof(front_probe)) && front_probe) {
+ 				bool clean = raphael_camera_front_probe(front_probe == 2 ? raphael_front_configuration_probe : NULL, NULL, NULL);
+--- a/kernel/bsd/dev/hakios.raphael-camera.h
++++ b/kernel/bsd/dev/hakios.raphael-camera.h
+@@ -63,3 +63,28 @@
+ 	}
+ 	say("raphael-camera: RPMh read-only stage complete; sensor remains unpowered by this driver\n");
+ }
++
++/* AKM09970. MiCode 663db50e, drivers/misc/akm09970.c consumes
++ * gpio-reset and gpio-irq. The mux state labels are reversed in DT.
++ * Verify with Android irq 27, the bound device, the live DT and
++ * pinctrl-sm8150.c using p1/scripts/hall_inputs.py before enabling. */
++static const uint32_t p1_hall_addresses[] = {
++    0x0390b000, 0x0351b000, 0x03d33000, 0x03d34000
++};
++static void
++p1_hall_inspect(void)
++{
++    static const unsigned gpio[] = {11, 27, 51, 52};
++    uint32_t enable=0;
++    bool ok=hakios_raphael_camera_rpmh_read("ldoc8",1,&enable);
++    say("p1hall: ldoc8 enabled=%u valid=%u; observer only\n",enable,ok);
++    for(unsigned i=0;i<4;i++){
++        vm_offset_t base=raphael_camera_map(p1_hall_addresses[i],0x1000);
++        if(!base){say("p1hall: map failed pin=%u\n",gpio[i]);return;}
++        uint32_t cfg=rd(base),io=rd(base+4);
++        spin_us(100);
++        bool same=cfg==rd(base) && (io&3)==(rd(base+4)&3);
++        say("p1hall: pin=%u cfg=%u io=%u stable=%u\n",gpio[i],cfg,io&3,same);
++    }
++    say("p1hall: read-only inspection complete, motor disabled\n");
++}
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1202,14 +1202,15 @@
+ 
+ #include "hakios.raphael-bt-rpmh.h"
+ 
+-/* Diagnostic readback only: no regulator request is changed. Limit the public
+- * interface to this board's four rear-sensor resources and three VRM fields. */
++/* Diagnostic readback only. Four camera VRMs plus just the enable
++ * field of the fixed 1.8V AKM09970 XOB supply, never other XOB fields. */
+ bool
+ hakios_raphael_camera_rpmh_read(const char *name, unsigned field, uint32_t *value)
+ {
+ 	if (!hakios_is_raphael() || !name || !value || field > 2 ||
+ 	    (strcmp(name, "bobc1") && strcmp(name, "smpc8") &&
+-	    strcmp(name, "smpa5") && strcmp(name, "ldoa17"))) return false;
++	    strcmp(name, "smpa5") && strcmp(name, "ldoa17") &&
++	    (strcmp(name, "ldoc8") || field != 1))) return false;
+ 	lck_mtx_lock(&rpmh_lock);
+ 	const struct cmd_db_entry *entry = rpmh_resource(name, 0);
+ 	bool ok = entry && ((entry->address >> 16) & 0xf) == 4 && !(entry->address & 0xff);

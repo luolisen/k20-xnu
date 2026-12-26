@@ -1,0 +1,39 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4286,6 +4286,10 @@
+ 				else if (hall == 7) { (void)p1_wave_test(); return; }
+ 				else if (hall == 8) { (void)p1_field_track(); return; }
+ 				else if (hall == 9) { (void)p1_loopback(); return; }
++				else if (hall == 14) {
++					if (raphael_preview_init()) (void)p1_oem_from_top_once();
++					return;
++				}
+ 				else if (hall == 13) {
+ 					if (raphael_preview_init()) (void)p1_oem_retract_once();
+ 					return;
+--- a/kernel/bsd/dev/hakios.raphael-front-preview.h
++++ b/kernel/bsd/dev/hakios.raphael-front-preview.h
+@@ -93,10 +93,10 @@
+     lck_mtx_lock(&raphael_preview_lock);
+     bool rear_done=rear_session_drain_locked();
+     bool front_done=front_session_drain_locked();
+-    bool ok=rear_done && front_done;
++    bool ok=rear_done && front_done && !raphael_motor.uncertain;
+     /* Drain waits include copies. A failed worker still needs its mechanical
+      * return once sensor teardown has completed. */
+-    if (raphael_motor.up && front_done && !front_hw.retain) ok=raphael_motor_move(false) && ok;
++    if (raphael_motor.up && !raphael_motor.uncertain && front_done && !front_hw.retain) ok=raphael_motor_move(false) && ok;
+     else if (raphael_motor.up) ok=false;
+     if (!rear_done || !front_done) raphael_preview_fault=true;
+     if (raphael_motor.dirty) ok = raphael_motor_restore() && ok;
+--- a/kernel/bsd/dev/hakios.raphael-motor.h
++++ b/kernel/bsd/dev/hakios.raphael-motor.h
+@@ -7,7 +7,7 @@
+     struct raphael_motor_channel pwm, pin;
+     struct raphael_probe_pin gpio[5]; /* mode0, mode1, sleep, direction, power */
+     uint8_t pwm_saved[7], pin_saved[6], subtype;
+-    bool ready, dirty, up, fault;
++    bool ready, dirty, up, fault, uncertain;
+ } raphael_motor;
+ static const uint8_t raphael_motor_pwm_regs[] = {0x40,0x41,0x42,0x43,0x44,0x45,0x46};
+ static const uint8_t raphael_motor_pin_regs[] = {0x40,0x41,0x42,0x44,0x45,0x46};

@@ -1,0 +1,132 @@
+--- a/kernel/bsd/dev/hakios.raphael-rear-session.h
++++ b/kernel/bsd/dev/hakios.raphael-rear-session.h
+@@ -269,7 +269,10 @@
+     raphael_session_reading = true;
+     raphael_session_last_read = began;
+     for (;;) {
+-        if (!ios_open || broken || raphael_preview_fault || raphael_session_exit || rear_stop_requested || raphael_selected_sensor != 1 ||
++        /* Requested XNU shutdown wakes an otherwise valid pending read.
++         * A latched camera fault keeps priority over cancellation. */
++        if (raphael_session_exit && !broken && !raphael_preview_fault) { error = ECANCELED; break; }
++        if (!ios_open || broken || raphael_preview_fault || rear_stop_requested || raphael_selected_sensor != 1 ||
+             (raphael_preview_cutoff_ms && ios_ms() >= raphael_preview_cutoff_ms)) { error = EIO; break; }
+         if (raphael_session_streaming) slot = raphael_queue_take(&raphael_session_queue);
+         if (slot >= 0) break;
+--- a/tools/check-raphael-session.py
++++ b/tools/check-raphael-session.py
+@@ -262,6 +262,9 @@
+  assert(raphael_session_read(&wrong)==EIO && !locks);
+  reset();raphael_session_enabled=true;hakios_camera_stop();
+  assert(raphael_session_exit&&!raphael_session_active&&!locks);
++ assert(raphael_session_read(&wrong)==ECANCELED && !locks && !raphael_session_reading);
++ raphael_preview_fault=true;
++ assert(raphael_session_read(&wrong)==EIO && !locks && !raphael_session_reading);
+  free(output);free((void *)raphael_session_pool);
+  puts("Production rear session, sensor exclusion, switch drain/timeout: 60-frame SOF/DMA cycle, slow reader exclusion, controls, 14 start/stream/cleanup faults, cutoff, RAW read ABI/content checks and orderly drain PASS");
+ }
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -420,6 +420,8 @@
+ 	bool            said_shape;
+ 	uint64_t        delivered, refused;
+ 	uint64_t        rate_frames, rate_first, rate_last; /* actual successful output callbacks */
++    unsigned        gap_100, gap_250;
++    double          gap_max;
+ 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
+ 	unsigned        held_next;
+ 	bool            said_pool;
+@@ -963,6 +965,8 @@
+ 		double ms = camera_interval_ms(out->rate_first, out->rate_last);
+ 		if (ms > 0) say("Raphael output rate: output=%s callbacks=%llu elapsed=%.2f ms fps=%.2f",
+ 		    out->name, (unsigned long long)out->rate_frames, ms, (out->rate_frames - 1) * 1000.0 / ms);
++        say("Raphael callback gaps: output=%s callbacks=%llu max=%.2f ms ge100=%u ge250=%u",
++            out->name,(unsigned long long)out->rate_frames,out->gap_max,out->gap_100,out->gap_250);
+ 	}
+ }
+ 
+@@ -971,6 +975,7 @@
+ {
+ 	if (out->rate_frames) output_rate(out);
+ 	out->rate_frames = out->rate_first = out->rate_last = 0;
++    out->gap_max = 0; out->gap_100 = out->gap_250 = 0;
+ 	for (unsigned i = 0; i < HELD; i++) {
+ 		if (out->held[i] != NULL) {
+ 			CVPixelBufferRelease(out->held[i]);
+@@ -1110,7 +1115,14 @@
+ 	}
+ 	((pixel_buffer_handler)out->handler)(pb, pts);
+ 	if (raphael_rear_only()) {
+-		out->rate_last = mach_absolute_time();
++        uint64_t delivered_at = mach_absolute_time();
++        if (out->rate_frames) {
++            double gap = camera_interval_ms(out->rate_last, delivered_at);
++            if (gap > out->gap_max) out->gap_max = gap;
++            out->gap_100 += gap >= 100;
++            out->gap_250 += gap >= 250;
++        }
++        out->rate_last = delivered_at;
+ 		if (out->rate_frames++ == 0) out->rate_first = out->rate_last;
+ 		if (out->rate_frames % 300 == 0) output_rate(out);
+ 	}
+@@ -1594,6 +1606,11 @@
+ 		}
+ 		uint64_t read_end = mach_absolute_time();
+ 		if (n != (ssize_t)bytes) {
++            if (complete_frame && !front && n < 0 && errno == ECANCELED) {
++                say("Raphael frame read cancelled during orderly shutdown, frames=%llu",
++                    (unsigned long long)s->frames);
++                break;
++            }
+ 			if (n < 0 && errno == EIO) {
+ 				say("the kernel's camera has had a fault: frame read returned %zd errno=%d (%s), frames=%llu graph=%u",
+ 				    n, errno, strerror(errno), (unsigned long long)s->frames, s->graph_running);
+@@ -1762,6 +1779,7 @@
+ 	}
+ 	if (prefetched) camera_prefetch_finish(&prefetch);
+ 	else free(buffer);
++    isp_release_tuning(&isp);
+ 	close(device);
+ 	say("the frames stopped (%llu)", s->frames);
+ 	return NULL;
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -1006,6 +1006,16 @@
+ 	return true;
+ }
+ 
++void
++isp_release_tuning(struct isp *isp)
++{
++    if (isp->tuning != NULL) {
++        free(isp->tuning->file);
++        free(isp->tuning);
++        isp->tuning = NULL;
++    }
++}
++
+ bool
+ isp_load_tuning(struct isp *isp, const char *path)
+ {
+@@ -1015,11 +1025,7 @@
+ 	const uint8_t *p, *end;
+ 	bool good = false;
+ 
+-	if (isp->tuning != NULL) {
+-		free(isp->tuning->file);
+-		free(isp->tuning);
+-		isp->tuning = NULL;
+-	}
++	isp_release_tuning(isp);
+ 	if (t != NULL && fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 8 && st.st_size < (16 << 20) &&
+ 	    (t->file = malloc((size_t)st.st_size)) != NULL && read(fd, t->file, (size_t)st.st_size) == st.st_size) {
+ 		p = t->file;
+--- a/userland/src/camera_isp.h
++++ b/userland/src/camera_isp.h
+@@ -139,6 +139,7 @@
+ void isp_set_ccm(struct isp *isp, const float m[9]);
+ /* the tuning in PATH (tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
+ bool isp_load_tuning(struct isp *isp, const char *path);
++void isp_release_tuning(struct isp *isp);
+ /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */
+ void isp_tune(struct isp *isp, float lux_index, float cct);
+ /* the colour temperature the white balance is at, by the tuning's reference lights (0: there are none) */

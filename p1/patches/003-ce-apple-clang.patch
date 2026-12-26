@@ -1,0 +1,62 @@
+diff --git a/wifi/lx/ath10k/patches/icnss-bootstrap.patch b/wifi/lx/ath10k/patches/icnss-bootstrap.patch
+index f105897..e7e7e9f 100644
+--- a/wifi/lx/ath10k/patches/icnss-bootstrap.patch
++++ b/wifi/lx/ath10k/patches/icnss-bootstrap.patch
+@@ -105,3 +105,57 @@
+  
+  static const struct of_device_id ath10k_snoc_dt_match[] = {
+  	{ .compatible = "qcom,wcn3990-wifi",
++--- a/ath10k/ce.c
+++++ b/ath10k/ce.c
++@@ -1461,7 +1461,11 @@
++ 
++ 	nentries = roundup_pow_of_two(nentries);
++ 
++-	src_ring = kzalloc_flex(*src_ring, per_transfer_context, nentries);
+++	/* Apple Clang rejects typeof on the counted flexible member.
+++	 * Keep saturating size arithmetic and the nentries assignment below. */
+++	src_ring = kzalloc(size_add(sizeof(*src_ring),
+++			     size_mul(nentries, sizeof(src_ring->per_transfer_context[0]))),
+++			     GFP_KERNEL);
++ 	if (src_ring == NULL)
++ 		return ERR_PTR(-ENOMEM);
++ 
++@@ -1518,7 +1522,11 @@
++ 
++ 	nentries = roundup_pow_of_two(nentries);
++ 
++-	src_ring = kzalloc_flex(*src_ring, per_transfer_context, nentries);
+++	/* Apple Clang rejects typeof on the counted flexible member.
+++	 * Keep saturating size arithmetic and the nentries assignment below. */
+++	src_ring = kzalloc(size_add(sizeof(*src_ring),
+++			     size_mul(nentries, sizeof(src_ring->per_transfer_context[0]))),
+++			     GFP_KERNEL);
++ 	if (!src_ring)
++ 		return ERR_PTR(-ENOMEM);
++ 
++@@ -1573,7 +1581,11 @@
++ 
++ 	nentries = roundup_pow_of_two(attr->dest_nentries);
++ 
++-	dest_ring = kzalloc_flex(*dest_ring, per_transfer_context, nentries);
+++	/* Apple Clang rejects typeof on the counted flexible member.
+++	 * Keep saturating size arithmetic and the nentries assignment below. */
+++	dest_ring = kzalloc(size_add(sizeof(*dest_ring),
+++			     size_mul(nentries, sizeof(dest_ring->per_transfer_context[0]))),
+++			     GFP_KERNEL);
++ 	if (dest_ring == NULL)
++ 		return ERR_PTR(-ENOMEM);
++ 
++@@ -1616,7 +1628,11 @@
++ 
++ 	nentries = roundup_pow_of_two(attr->dest_nentries);
++ 
++-	dest_ring = kzalloc_flex(*dest_ring, per_transfer_context, nentries);
+++	/* Apple Clang rejects typeof on the counted flexible member.
+++	 * Keep saturating size arithmetic and the nentries assignment below. */
+++	dest_ring = kzalloc(size_add(sizeof(*dest_ring),
+++			     size_mul(nentries, sizeof(dest_ring->per_transfer_context[0]))),
+++			     GFP_KERNEL);
++ 	if (!dest_ring)
++ 		return ERR_PTR(-ENOMEM);
++ 

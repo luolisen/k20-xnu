@@ -1,0 +1,14 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -117,6 +117,11 @@
+ #ifdef P1_SENSOR_INSTANCE
+ static LCK_GRP_DECLARE(adsp_lock_group, "raphael-slpi");
+ static bool p1_paired,p1_pair_ready;
++/* One SLPI owner. The shutdown path may request a protocol drain before
++ * interrupting a stalled transport; it never sends SSC commands itself. */
++static bool p1_continuous;
++static uint32_t p1_service_phase;
++enum { P1_PREPARING, P1_SERVING, P1_DRAINING, P1_DRAINED };
+ static uint32_t p1_audio_match,p1_audio_context;
+ #define p1_sensor_edge true
+ #else

@@ -1,0 +1,58 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -2179,6 +2179,7 @@
+ static bool raphael_ipa_preboot_stop(void);
+ static void ripa_qmi_stop(void);
+ static void p1_rf_stop(void);
++static void p1_loc_stop(void);
+ 
+ static bool
+ dsp_shutdown(const char *why)
+@@ -2191,6 +2192,7 @@
+ 	if (!leaving) {
+ 		hakios_lx_stop();                      /* (the driver, if it stayed up: it leaves its network and goes down in order) */
+ 		hakios_wlfw_stop(step);                /* (what the stand-in of step 15 has to say first, while there is a link) */
++        p1_loc_stop();
+ 		p1_rf_stop();
+ 		ripa_qmi_stop();
+ 		link_stop();
+@@ -3746,6 +3748,7 @@
+ }
+ static bool p1_rf_link_ready(void);
+ #include "hakios.raphael-sim.h"
++#include "p1-loc.inc"
+ 
+ /* ---- the link's thread -------------------------------------------------------------------------------- */
+ 
+@@ -3824,9 +3827,11 @@
+             raphael_baseband_poll();
+         }
+ 		else raphael_sim_tick();
++        p1_loc_tick();
+ 		tftp_expire();
+ 		lck_mtx_unlock(&qrtr_calling);
+ 	}
++    p1_loc_close();
+ 	raphael_sim_close();
+ 	link_runs = false;
+ 	thread_terminate(current_thread());
+@@ -5343,6 +5348,19 @@
+     for (unsigned i=0;i<4;i++)if (!rmtfs.files[i].data || !rmtfs.files[i].size)return false;
+     return true;
+ }
++static void p1_loc_stop(void)
++{
++    if (!link_runs || current_thread()==link_thread_is || hakios_wifi_option("p1_gnss")!=1) return;
++    for (unsigned i=0;i<500 && link_runs;i++) {
++        lck_mtx_lock(&qrtr_calling);
++        p1_loc.closing=true;
++        bool done=p1_loc.phase==LOC_DONE || p1_loc.phase==LOC_OFF;
++        lck_mtx_unlock(&qrtr_calling);
++        if (done) break;
++        sleep_ms(10);
++    }
++}
++
+ static void p1_rf_stop(void)
+ {
+     if (!hakios_is_raphael() || current_thread()==link_thread_is || !link_runs)return;

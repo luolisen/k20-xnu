@@ -1,0 +1,63 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -3855,11 +3855,10 @@
+ #include "computer-link-loader.inc"
+ #include "computer-link-native.inc"
+ 
+-/* MiCode 663db50e drivers/power/reset/msm-poweroff.c, checked against
+- * both DTs, the Raphael configuration map, and the NS_DEVICE mapping.
+- * This one-word request is never issued by a boot path or on a timer. */
+-#define P1_RESTART_ADDRESS (0x146bf000ULL + 0x65cULL)
+-#define P1_BOOTLOADER_REASON 0x77665500U
++/* The live DT selects stored hard-reset reasons in primary PM8150 PON.
++ * Leave the unrecognized IMEM word untouched. Only permit an explicitly
++ * requested transition after the kernel is idle, never in the boot path. */
++#include "p1-pon.inc"
+ static int
+ p1_restart_command(const char *cmd, int busy)
+ {
+@@ -3869,31 +3868,24 @@
+         starts_with(last_result,"not-started ") || starts_with(last_result,"returned "))) {
+         fb_reply("FAIL","idle Raphael loader required");return 1;
+     }
+-    volatile uint32_t *at=(volatile uint32_t *)(uintptr_t)P1_RESTART_ADDRESS;
+-    uint32_t old=*at;
+-    const char *state=old==0 ? "clear" : old==0x77665501U ? "normal" :
+-        old==P1_BOOTLOADER_REASON ? "bootloader" : "occupied";
++    uint32_t channel=0,old=0;
++    if (!p1_pon_inspect(&channel,&old)) {
++        fb_reply(query?"OKAY":"FAIL","unavailable");return 1;
++    }
+     if (query) {
+-        char raw[]="occupied-00000000";
+-        if (str_eq(state,"occupied")) {
+-            for (unsigned i=0;i<8;i++) raw[9+i]="0123456789abcdef"[(old>>(28-4*i))&15];
+-            state=raw;
+-        }
+-        fb_reply("OKAY",state);return 1;
++        char raw[]="pon2-00";
++        raw[5]="0123456789abcdef"[old>>4];
++        raw[6]="0123456789abcdef"[old&15];
++        fb_reply("OKAY",raw);return 1;
+     }
+-    if (str_eq(state,"occupied") || *at!=old) {
+-        fb_reply("FAIL","restart word in use");return 1;
+-    }
+-    *at=P1_BOOTLOADER_REASON;
+-    __asm__ volatile("dsb sy" ::: "memory");
+-    if (*at!=P1_BOOTLOADER_REASON) {
+-        fb_reply("FAIL","bootloader reason did not latch");return 1;
++    uint32_t value=(P1_PON_BOOTLOADER<<1)|(old&1U);
++    if (!p1_pon_change(channel,old,value)) {
++        fb_reply("FAIL","restart reason not verified");return 1;
+     }
+     fb_reply("OKAY","");
+     BS->stall(200000);
+-    ST->rt->reset_system(1 /* EfiResetWarm via ArmPsciResetSystemLib */,0,0,NULL);
+-    *at=old;
+-    __asm__ volatile("dsb sy" ::: "memory");
++    ST->rt->reset_system(0 /* EfiResetCold */,0,0,NULL);
++    (void)p1_pon_change(channel,value,old);
+     return 1;
+ }
+ 

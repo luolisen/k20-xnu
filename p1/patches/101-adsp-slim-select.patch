@@ -1,0 +1,56 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2403,6 +2403,8 @@
+ 	return error;
+ }
+ 
++#include "p1-slim.inc"
++
+ static void
+ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
+ {
+@@ -2486,7 +2488,7 @@
+ 		printf("adsp: qrtr: %u bytes that are no datagram (they begin %#x)\n", length, length ? data[0] : 0);
+ 		return;
+ 	}
+-	if (header.size == 0 || at + header.size > length) {
++	if (header.size == 0 || at > length || header.size > length - at) {
+ 		printf("adsp: qrtr: a datagram of %u bytes in a message of %u: dropped\n", header.size, length);
+ 		return;
+ 	}
+@@ -2507,9 +2509,13 @@
+ 		struct qrtr_control control = { 0 };
+ 
+ 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
++		if (header.size < 4 || ((control.command == QRTR_NEW_SERVER || control.command == QRTR_DEL_SERVER) &&
++		    header.size < sizeof(control))) return;
++		p1_slim_event(&header, &control);
+ 		qrtr_control(&header, &control);
+ 		return;
+ 	}
++	if (p1_slim_receive(&header, data + at)) return;
+ 	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
+ 	    header.from_node, header.from_port, header.to_port);
+ }
+@@ -3282,6 +3288,7 @@
+ 	if (step == STEPS && dsp_started) {
+ 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+ 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
++		p1_slim_probe();
+ 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
+ 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, hakios.mic.c) */
+ 		if (!hakios_is_raphael()) battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
+@@ -3309,7 +3316,12 @@
+ 		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
+ 		return;
+ 	}
+-	if (hakios_is_raphael()) aoss.size=0x1000;
++	if (hakios_is_raphael()) {
++		aoss.size=0x1000;
++		uint32_t level = 0;
++		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level == 1)
++			p1_slim_mode = level;
++	}
+ 	if (last_step == 0) {
+ 		/* all of it, on a thread of its own, and left up */
+ 		/* adsp=2..11: asynchronous staged probes after root mounts; 1=all. */

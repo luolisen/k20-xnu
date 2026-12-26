@@ -1,0 +1,120 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1852,7 +1852,12 @@
+ 	bool prefetched = false;
+ 	if (complete_frame) {
+ 		bytes = sizeof(head) + (size_t)raw_stride * raw_height;
++#ifdef P1_CAMERA_LIFETIME
++		int error = camera_prefetch_start_running(&prefetch, bytes, read_complete_frame, &device,
++		    mach_absolute_time, &s->running);
++#else
+ 		int error = camera_prefetch_start(&prefetch, bytes, read_complete_frame, &device, mach_absolute_time);
++#endif
+ 		prefetched = error == 0;
+ 		say("Raphael complete-frame prefetch: enabled=%u bytes=%zu error=%d", prefetched, bytes, error);
+ 	}
+@@ -2167,8 +2172,13 @@
+ 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
+ 		}
+ 	}
+-	if (prefetched) camera_prefetch_finish(&prefetch);
+-	else free(buffer);
++	if (prefetched) {
++		camera_prefetch_finish(&prefetch);
++#ifdef P1_CAMERA_LIFETIME
++		say("Raphael prefetch drained: reads=%llu taken=%llu cancelled=%u",
++		    (unsigned long long)prefetch.reads, (unsigned long long)prefetch.taken, prefetch.cancelled);
++#endif
++	} else free(buffer);
+     isp_release_tuning(&isp);
+ 	close(device);
+ 	say("the frames stopped (%llu)", s->frames);
+--- a/userland/src/camera_prefetch.h
++++ b/userland/src/camera_prefetch.h
+@@ -30,7 +30,23 @@
+     void *context;
+     bool stop;
+     int ready, held;
++    const _Atomic bool *running;
++    uint64_t reads, taken;
++    bool cancelled;
+ };
++
++/* Called with lock held. The stream outlives finish() and the next Begin
++ * cannot reuse its running flag until this worker has been joined. Do not
++ * interrupt an in-flight cdev read. Only suppress the next lease/read. */
++static bool
++camera_prefetch_stopping(struct camera_prefetch *p)
++{
++    if (p->running && !*p->running && !p->cancelled) {
++        p->cancelled = p->stop = true;
++        pthread_cond_broadcast(&p->changed);
++    }
++    return p->stop;
++}
+ 
+ static void *
+ camera_prefetch_reader(void *context)
+@@ -42,7 +58,8 @@
+         /* One queued frame at most, even when the consumer has no lease yet. */
+         while (!p->stop && (p->ready >= 0 || p->held == slot))
+             pthread_cond_wait(&p->changed, &p->lock);
+-        if (p->stop) break;
++        if (camera_prefetch_stopping(p)) break;
++        ++p->reads;
+         pthread_mutex_unlock(&p->lock);
+         struct camera_prefetch_frame *f = &p->frame[slot];
+         f->began = p->now();
+@@ -50,7 +67,7 @@
+         f->error = f->length < 0 ? errno : 0;
+         f->ended = p->now();
+         pthread_mutex_lock(&p->lock);
+-        if (p->stop) break;
++        if (camera_prefetch_stopping(p)) break;
+         p->ready = slot;
+         slot ^= 1;
+         pthread_cond_broadcast(&p->changed);
+@@ -61,11 +78,13 @@
+ 
+ /* Caller only uses take/finish after successful initialization. */
+ static int
+-camera_prefetch_start(struct camera_prefetch *p, size_t bytes,
+-    ssize_t (*read_frame)(void *, void *, size_t), void *context, uint64_t (*now)(void))
++camera_prefetch_start_running(struct camera_prefetch *p, size_t bytes,
++    ssize_t (*read_frame)(void *, void *, size_t), void *context, uint64_t (*now)(void),
++    const _Atomic bool *running)
+ {
+     memset(p, 0, sizeof(*p));
+     p->ready = p->held = -1;
++    p->running = running;
+     p->bytes = bytes; p->read_frame = read_frame; p->context = context; p->now = now;
+     p->frame[0].data = malloc(bytes);
+     p->frame[1].data = malloc(bytes);
+@@ -84,6 +103,13 @@
+     return error;
+ }
+ 
++static inline int
++camera_prefetch_start(struct camera_prefetch *p, size_t bytes,
++    ssize_t (*read_frame)(void *, void *, size_t), void *context, uint64_t (*now)(void))
++{
++    return camera_prefetch_start_running(p, bytes, read_frame, context, now, NULL);
++}
++
+ /* Single consumer: invalidates its previous lease, then waits for the next
+  * result (including errors/short reads). Header and body stay in one buffer. */
+ static const struct camera_prefetch_frame *
+@@ -92,9 +118,11 @@
+     pthread_mutex_lock(&p->lock);
+     p->held = -1;
+     pthread_cond_broadcast(&p->changed);
+-    while (p->ready < 0 && !p->stop) pthread_cond_wait(&p->changed, &p->lock);
++    while (p->ready < 0 && !camera_prefetch_stopping(p))
++        pthread_cond_wait(&p->changed, &p->lock);
+     const struct camera_prefetch_frame *f = NULL;
+-    if (!p->stop) {
++    if (!camera_prefetch_stopping(p)) {
++        ++p->taken;
+         p->held = p->ready;
+         p->ready = -1;
+         f = &p->frame[p->held];

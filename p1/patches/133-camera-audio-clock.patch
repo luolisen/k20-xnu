@@ -1,0 +1,20 @@
+--- a/userland/src/inject_media.c
++++ b/userland/src/inject_media.c
+@@ -266,11 +266,17 @@
+  */
+ #define ERROR_NO_SUCH_THING     1852797029      /* 'nope' */
+ 
++#ifdef P1_CAMERA_AUDIO_CLOCK
++#include "camera-audio-clock.inc"
++#endif
+ static IMP original_audio_source_start;
+ 
+ static BOOL
+ audio_source_start(id self, SEL selector, id *error)
+ {
++#ifdef P1_CAMERA_AUDIO_CLOCK
++    p1_source_clock(self);
++#endif
+ 	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
+ 	id made = error != NULL ? *error : NULL;
+ 	static bool said;

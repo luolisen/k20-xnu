@@ -1,0 +1,118 @@
+--- a/kernel/bsd/dev/hakios.raphael-ipa-boot.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-boot.h
+@@ -126,6 +126,7 @@
+ static bool
+ raphael_ipa_preboot_stop(void)
+ {
++    bool was_up=raphael_ipa_pas_started;
+     if(raphael_ipa_pas_started) {
+         uint64_t answer=~0ull;
+         int32_t result=scm("to stop Raphael IPA after MPSS",SCM_PAS_SHUTDOWN,SCM_ONE_VALUE,15,0,0,0,&answer);
+@@ -135,7 +136,10 @@
+     /* Panic/quiesce has interrupts disabled: do not acquire rpmh_lock. */
+     if(!ripa_space_off())return false;
+     if(leaving)return true;
+-    return raphael_ipa_vote_restore();
++    bool ok=raphael_ipa_vote_restore();
++    if(was_up) tell("p1ipa: PAS stopped=1 streams detached=%u context retired=%u vote cleanup=%u\n",
++        !ripa.touched && !ripa.on,ripa.retired,ok);
++    return ok;
+ }
+ static bool
+ raphael_ipa_preboot(void)
+@@ -202,6 +206,8 @@
+     ((void)0);
+     if(result || answer)goto out;
+     raphael_ipa_pas_started=true;raphael_ipa_boot_state=1;raphael_ipa_stage=68;ok=true;
++    tell("p1ipa: PAS authenticated mode=%u verified=%u segments=%u resources=%u\n",
++        mode,plan.bytes,plan.count,raphael_ipa_resources);
+     if(mode>=5 && !ripa_hardware_init()){ok=false;goto out;}
+     ((void)0);
+ out:
+@@ -217,6 +223,7 @@
+         if(stopped && !raphael_ipa_vote_restore())((void)0);
+         if(stopped)raphael_ipa_pas_started=false;
+         raphael_ipa_boot_state=-1;if(raphael_ipa_stage>0)raphael_ipa_stage=-raphael_ipa_stage;
++        tell("p1ipa: failed stage=%d stopped=%u\n",raphael_ipa_stage,stopped);
+     }
+     return ok;
+ }
+--- a/kernel/bsd/dev/hakios.raphael-ipa-platform.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-platform.h
+@@ -64,11 +64,12 @@
+     if(!ripa.tables && kmem_alloc(kernel_map,&ripa.tables,round_page(RIPA_TABLES*4096),
+         KMA_KOBJECT|KMA_ZERO|KMA_DATA,VM_KERN_MEMORY_IOKIT)!=KERN_SUCCESS)return false;
+     bzero((void*)ripa.tables,RIPA_TABLES*4096);ripa.count=1;
+-    /* Replaced by prepare-ipa-r8.py from the actual /memory reg property. */
++    /* This unit's live /memory reg, verified in ipa_inputs.py. Exclude
++     * DDR holes and memory above the end of the 8 GiB configuration. */
+     static const uint64_t memory[][2]={
+-        {0x80000000ull,0x39900000ull},
++        {0x80000000ull,0x3bb00000ull},
+         {0xc0000000ull,0xc0000000ull},
+-        {0x180000000ull,0x200000000ull},
++        {0x180000000ull,0x100000000ull},
+     };
+     for(unsigned i=0;i<sizeof(memory)/sizeof(memory[0]);i++)
+         if(!ripa_map(memory[i][0],memory[i][1],false))return false;
+@@ -97,7 +98,7 @@
+         for(unsigned i=0;i<3;i++)if(at>=blocks[i]->base && at-blocks[i]->base<blocks[i]->size){
+             physical=blocks[i]->phys+at-blocks[i]->base;break;
+         }
+-        ((void)0);
++        if(!leaving) printf("p1ipa: SMMU readback mismatch at %#llx\n",physical);
+     }
+     return got==value;
+ }
+@@ -198,7 +199,7 @@
+ ripa_space_on(void)
+ {
+     if(ripa.on)return true;
+-    if(ripa.touched)return false;
++    if(ripa.retired || ripa.touched)return false;
+     if(!ripa_tables_prepare())return false;
+     uint64_t root=kvtophys(ripa.tables);
+     if(!root || (root&4095) || root>=(1ull<<36))return false;
+@@ -250,7 +251,9 @@
+         ripa.smr_dirty|=1u<<i;
+         if(!ripa_smmu_put(ripa_smmu.base+0x800+4*ripa.match[i],(1u<<31)|streams[i]))goto failed;
+     }
+-    ripa.on=true;ok=true;goto out;
++    ripa.on=true;ok=true;
++    printf("p1ipa: SMMU active streams=2 tables=%u\n",ripa.count);
++    goto out;
+ failed:
+     if(!ripa_space_restore_locked())((void)0);
+ out:
+@@ -271,9 +274,9 @@
+ {
+     if(!ripa.on)return false;
+     raphael_ipa_stage=70;((void)0);
+-    need(&ripa_regs);uint32_t version=rd(ripa_regs.base+0x34),shared=rd(ripa_regs.base+0x54);
++    need(&ripa_regs);if(!ripa_regs.base)return false;uint32_t version=rd(ripa_regs.base+0x34),shared=rd(ripa_regs.base+0x54);
+     ripa.restricted=(shared>>16)*8;ripa.shared_bytes=(shared&0xffff)*8;
+-    ((void)0);
++    printf("p1ipa: version=%#x shared=%u restricted=%u\n",version,ripa.shared_bytes,ripa.restricted);
+     if(!version || version==~0u || ripa.shared_bytes<RAPHAEL_IPA_END ||
+         ripa.restricted>ripa_sram.size-RAPHAEL_IPA_END)return false;
+     /* IPA4.1 has legacy aggregation counters: do not touch 4.5+ Qtime regs. */
+@@ -296,7 +299,7 @@
+         uint32_t word=v[g][0]|(uint32_t)v[g][1]<<8|(uint32_t)v[g+1][0]<<16|(uint32_t)v[g+1][1]<<24;
+         if(!ripa_write_checked((side?0x500:0x400)+0x20*n+2*g,word,0x3f3f3f3f))return false;
+     }
+-    need(&ripa_sram);vm_offset_t sram=ripa_sram.base+ripa.restricted;
++    need(&ripa_sram);if(!ripa_sram.base)return false;vm_offset_t sram=ripa_sram.base+ripa.restricted;
+     /* Preserve the uC mailbox/info and descriptor RAM. No 4.11 offsets. */
+     for(uint32_t at=0x280;at<0x2400;at+=4)wr(sram+at,0);
+     static const uint16_t paired[]={0x288,0x308,0x388,0x408,0x488,0x508,0x588,0x608,0x688,0x7d0,0xbd8,0xc30};
+@@ -308,8 +311,8 @@
+         if(rd(sram+paired[i]-8)!=0xdeadbeef || rd(sram+paired[i]-4)!=0xdeadbeef)return false;
+     if(rd(sram+0x23fc)!=0xdeadbeef || !ripa_write_checked(0x1e8,ripa.restricted+0x7d0,~0u))return false;
+     (void)ripa_gsi_ready();
+-    need(&ripa_gsi);uint32_t status=rd(ripa_gsi.base);
+-    ((void)0);
++    need(&ripa_gsi);if(!ripa_gsi.base)return false;uint32_t status=rd(ripa_gsi.base);
++    printf("p1ipa: shared=%u restricted=%u GSI=%#x\n",ripa.shared_bytes,ripa.restricted,status);
+     if(rd(ripa_cb.base+0x58)&0xc00001fe)return false; /* Rings still require actual EE0 readiness. */
+     ripa.hardware=true;raphael_ipa_stage=78;
+     ((void)0);return true;

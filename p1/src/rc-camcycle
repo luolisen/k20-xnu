@@ -1,0 +1,20 @@
+/redwood/bin/hello_dyn K20-P1-camera-cycles
+/redwood/bin/radio-state &
+/redwood/bin/rwtouch wait 45 swipe 0.5 0.995 0.50 0.35 290
+/redwood/bin/rwtouch wait 5
+/redwood/bin/hello_dyn K20-P1-camera-open-1
+/redwood/bin/battery_test open camera://
+/redwood/bin/rwtouch wait 18
+/redwood/bin/battery_test open prefs:root=DISPLAY
+/redwood/bin/rwtouch wait 12
+/redwood/bin/hello_dyn K20-P1-camera-open-2
+/redwood/bin/battery_test open camera://
+/redwood/bin/rwtouch wait 32
+/redwood/bin/battery_test open prefs:root=DISPLAY
+/redwood/bin/rwtouch wait 12
+/redwood/bin/hello_dyn K20-P1-camera-open-3
+/redwood/bin/battery_test open camera://
+/redwood/bin/rwtouch wait 75
+/redwood/bin/battery_test open prefs:root=DISPLAY
+/redwood/bin/rwtouch wait 12
+/redwood/bin/hello_dyn K20-P1-camera-cycles-done

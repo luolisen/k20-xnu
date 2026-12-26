@@ -1,0 +1,30 @@
+--- a/kernel/bsd/dev/hakios.ipa.c
++++ b/kernel/bsd/dev/hakios.ipa.c
+@@ -524,6 +524,7 @@
+ }
+ 
+ #include "p1-gsi.inc"
++#include "p1-channels.inc"
+ 
+ /* One immediate command, waited for (up to 200 ms). The payload is copied into the slot's buffer. */
+ static bool
+--- a/kernel/bsd/dev/hakios.raphael-ipa-boot.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-boot.h
+@@ -7,6 +7,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/hakios.ipa.h>
+ extern bool p1_gsi_probe(void);
++extern bool p1_four_rings(void);
+ extern bool raphael_ipa_data_start(void);
+ extern void raphael_ipa_data_stop(void);
+ extern void raphael_modem_data_poll(void);
+@@ -214,7 +215,8 @@
+     if(PE_parse_boot_argn("p1_gsi",&test,sizeof(test)) && test){
+         raphael_ipa_stage=79;
+         tell("p1gsi: entry mode=%u test=%u ready=%u\n",mode,test,ripa_data_gsi_ready());
+-        if(mode!=5 || test!=1 || !ripa_data_gsi_ready() || !p1_gsi_probe() || !ripa_data_gsi_ready()){
++        if(mode!=5 || test>2 || !ripa_data_gsi_ready() ||
++           !(test==1?p1_gsi_probe():p1_four_rings()) || !ripa_data_gsi_ready()){
+             ok=false;goto out;
+         }
+         raphael_ipa_stage=80;

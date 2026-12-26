@@ -1,0 +1,17 @@
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -1618,8 +1618,13 @@
+ 		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+ 		offers_sae |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 8;
+ 	}
++	/* Selected network only, after checking both list lengths. Report its
++	 * advertised capabilities, without SSIDs, addresses or key material.
++	 * A non-CCMP selector alone does not tell us which alternative it is. */
++	lx_tell("P1rsn: group=%u pair_ccmp=%u psk=%u sae=%u\n",
++	    *group_cipher, (unsigned)ccmp, (unsigned)passphrase, (unsigned)offers_sae);
+ 	if (*group_cipher != 4) {
+-		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
++		return ("it ciphers frames to everybody with something other than CCMP");
+ 	}
+ 	if (!ccmp) {
+ 		return ("it does not offer CCMP");

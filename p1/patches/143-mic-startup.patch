@@ -1,0 +1,20 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2435,11 +2435,17 @@
+         p1_pcm.active || p1_pcm.rollback || p1_pcm_serial>0x3fffffe0u) return false;
+     if (!hakios_raphael_input_requested(session)) return true;
+     p1_pcm=(struct p1_pcm_path){0};
++    uint64_t started=now_us();
+     p1_pcm_session=session;
+     p1_input_path_safe=true;
+     memset(&p1_wcd_irq,0,sizeof(p1_wcd_irq));
+     tell("P1input: begin session=%u\n",session);
+     p1_slim_probe();
++    tell("P1hpf: session=%u first=%llu due=%llu done=%llu periods=%u peak=%u nonzero=%u varying=%u\n",
++        session,(unsigned long long)(p1_pcm.first_us?p1_pcm.first_us-started:0),
++        (unsigned long long)(p1_pcm.hpf_due_us?p1_pcm.hpf_due_us-started:0),
++        (unsigned long long)(p1_pcm.hpf_done_us?p1_pcm.hpf_done_us-started:0),p1_pcm.early_periods,
++        p1_pcm.early_peak,p1_pcm.early_nonzero,p1_pcm.early_changes);
+     tell("P1input: finish session=%u safe=%u periods=%u frames=%u fault=%u release=%u irq=%u bad=%u\n",
+         session,(unsigned)p1_input_path_safe,p1_pcm.consumed,p1_pcm.frames,p1_pcm.fault,p1_pcm.rollback,
+         p1_wcd_irq.reconfigs,p1_wcd_irq.last_bad);

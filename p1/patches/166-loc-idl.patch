@@ -1,0 +1,13 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -3748,7 +3748,9 @@
+ }
+ static bool p1_rf_link_ready(void);
+ #include "hakios.raphael-sim.h"
+-/* Passive QMI status queries and checksummed multi-sentence epochs. */
++/* Qualcomm LOC IDL: high accuracy, expanded SV arrays and NMEA.
++ * Keep the wire definitions visible to both the owner and host replay. */
++#include "p1-loc-wire.h"
+ #include "p1-loc-batch.h"
+ #include "p1-loc.inc"
+ 

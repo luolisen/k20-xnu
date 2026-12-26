@@ -1,0 +1,20 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -2802,6 +2802,7 @@
+ 
+ #include "p1-ufs-cache.inc"
+ #include "p1-lab-data.inc"
++#include "p1-rtc.inc"
+ 
+ static int
+ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -3185,6 +3186,9 @@
+ 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
+ 	uint64_t epoch = firmware_epoch();
+ 	print("P1 clock: UEFI epoch=%d\n", epoch);
++    int rtc=plat==&platform_raphael?p1_rtc_epoch(pi.cmdline,&epoch):0;
++    if(rtc<0){print("P1 clock: RTC or calibration invalid, boot refused\n");return 0;}
++    if(rtc>0)print("P1 clock: PM8150 calibrated UTC=%d\n",epoch);
+ 	if (epoch != 0) {
+ 		dt_prop_u64(&w, "boot-epoch", epoch);
+ 	}

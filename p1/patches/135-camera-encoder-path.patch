@@ -1,0 +1,25 @@
+--- a/userland/src/inject_media.c
++++ b/userland/src/inject_media.c
+@@ -503,6 +503,8 @@
+ #ifdef P1_CAMERA_WRITER
+     { "BWQuickTimeMovieFileSinkNode", "renderSampleBuffer:forInput:", 0x1a1fe75e8UL, (IMP)p1_movie_render, &p1_render_original[0], true, false },
+     { "BWAudioConverterNode", "renderSampleBuffer:forInput:", 0x1a202cfe0UL, (IMP)p1_audio_render, &p1_render_original[1], true, false },
++    { "BWVideoCompressorNode", "renderSampleBuffer:forInput:", 0x1a20edb8cUL, (IMP)p1_video_render, &p1_orig_video, true, false },
++    { "BWLimitedGMErrorLogger", "logErrorNumber:errorString:", 0x1a2014cb8UL, (IMP)p1_video_log, &p1_orig_log, true, false },
+     { "BWVideoOrientationMetadataNode", "renderSampleBuffer:forInput:", 0x1a215c930UL, (IMP)p1_orientation_render, &p1_render_original[2], true, false },
+ #endif
+     { "BWGraph", "stop:", 0x1a1f1fb24UL, (IMP)p1_bw_graph_stop, &p1_orig_graph_stop, true, false },
+@@ -551,7 +553,13 @@
+ 			continue;
+ 		}
+ #ifdef P1_CAMERA_WRITER
++        if (r->replacement==(IMP)p1_video_log && (!method_getTypeEncoding(method) ||
++            strcmp(method_getTypeEncoding(method),"v28@0:8i16@20"))) {
++            say("P1codec: refused logger type=%s\n",method_getTypeEncoding(method)?method_getTypeEncoding(method):"-");
++            continue;
++        }
+         if ((r->replacement == (IMP)p1_movie_render || r->replacement == (IMP)p1_audio_render ||
++             r->replacement == (IMP)p1_video_render ||
+              r->replacement == (IMP)p1_orientation_render) &&
+             (method_getTypeEncoding(method)==NULL || strcmp(method_getTypeEncoding(method),
+                  "v32@0:8^{opaqueCMSampleBuffer=}16@24"))) {

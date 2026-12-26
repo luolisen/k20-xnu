@@ -1,0 +1,32 @@
+--- a/kernel/bsd/dev/hakios.input.c
++++ b/kernel/bsd/dev/hakios.input.c
+@@ -228,7 +228,15 @@
+ 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
+ 		printf("hakios-touch: cannot create the device\n");
+ 	}
+-	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
++	/* The upstream debugger gesture skips sync and unmount. Only a RAM
++	 * diagnostic explicitly built with touch_exit=1 may use it on Raphael. */
++	uint32_t diagnostic=0;
++	char volume[64]={0};
++	if (!PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) &&
++	    (!hakios_is_raphael() || (PE_parse_boot_argn("touch_exit",&diagnostic,sizeof(diagnostic)) && diagnostic==1))) {
++		exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
++	}
++	printf("hakios-touch: five-finger debug exit=%u\n",(unsigned)(exit_call!=NULL));
+ 	hakios_cpufreq_init();
+ 	hakios_virtio_input_init();
+ 	if (hakios_is_raphael()) {
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -508,7 +508,9 @@
+ 	uint32_t seconds = 0;
+ 	uint64_t deadline;
+ 
+-	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
++	char volume[64]={0};
++	if (PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) ||
++	    !PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
+ 		return;
+ 	}
+ 	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);

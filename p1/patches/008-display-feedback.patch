@@ -1,0 +1,155 @@
+diff --git a/kernel/bsd/dev/hakios.display.c b/kernel/bsd/dev/hakios.display.c
+index eeed3fb..89a47ad 100644
+--- a/kernel/bsd/dev/hakios.display.c
++++ b/kernel/bsd/dev/hakios.display.c
+@@ -11,6 +11,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/hakios.loader-display.h>
+ 
++extern void hakios_tl(const char *, ...) __printflike(1, 2);
+ static struct hakios_display_scan scan;
+ extern int raphael_display_scan_counter(uint32_t *line);
+ 
+@@ -84,7 +85,7 @@ command_scan_start(void)
+ 	if (scan.lines < scan.shown || scan.lines > 0xffff) return 0;
+ 	scan.millihz = (uint32_t)(1000000000000ULL / scan.frame_ns);
+ 	scan.ok = 1;
+-	printf("display: raphael command TE: %u.%03u Hz, %u ticks/frame, %llu ns/tick; page flips retained (fb_scan=1)\n",
++	hakios_tl("display: raphael command TE: %u.%03u Hz, %u ticks/frame, %llu ns/tick; page flips retained (fb_scan=1)\n",
+ 	    scan.millihz / 1000, scan.millihz % 1000, scan.lines, scan.line_ns);
+ 	return 1;
+ }
+@@ -162,7 +163,7 @@ brightness_prepare(void)
+ 	brightness_status = error;
+ 	if (error) return false;
+ 	brightness_backend = 2;
+-	printf("display: Raphael DSI brightness %u%%, panel readback %d\n", dsi_percent, brightness_feedback);
++	hakios_tl("display: Raphael DSI brightness %u%%, panel readback %d\n", dsi_percent, brightness_feedback);
+ 	return true;
+ }
+ 
+@@ -244,3 +245,30 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, brightness_backend, CTLFLAG_RD | CTLFLAG_LOCK
+     &brightness_backend, 0, "brightness transport: 0 unavailable, 1 UEFI, 2 DSI0");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, brightness_feedback, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &brightness_feedback, 0, "1: panel readback, 0: last successfully commanded level");
++
++/* Explicit diagnostic. Always perform a fresh panel transaction. Never return
++ * the cached command as feedback. The reader holds the same locks as writers. */
++static int
++brightness_panel_sysctl SYSCTL_HANDLER_ARGS
++{
++	uint32_t percent = 0;
++	int error = ENXIO;
++	if (req->newptr) return EPERM;
++	lck_mtx_lock(&brightness_lock);
++	if (brightness_prepare() && brightness_backend == 2) {
++		hakios_display_scanout_lock();
++		error = dsi_brightness_read(&percent);
++		hakios_display_scanout_unlock();
++		if (!error) {
++			brightness_feedback = 1;
++			dsi_percent = percent;
++		} else brightness_feedback = 0;
++		brightness_status = error;
++	}
++	lck_mtx_unlock(&brightness_lock);
++	if (error) return error;
++	int actual = (int)percent;
++	return sysctl_handle_int(oidp, &actual, 0, req);
++}
++SYSCTL_PROC(_kern_hakios, OID_AUTO, brightness_panel, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, brightness_panel_sysctl, "I", "fresh DCS 0x52 panel measurement, in percent");
+diff --git a/kernel/osfmk/arm64/loader_return.c b/kernel/osfmk/arm64/loader_return.c
+index 0978dec..0c06d11 100644
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -212,6 +212,8 @@ struct loader_live {
+ 	const uint64_t *framebuffer;
+ 	uint64_t magic4;
+ 	const struct cl_shared *computer_link;
++	uint64_t magic5;
++	const uint64_t *presented;       /* high 32 bits: generation, low 32 bits: physical front */
+ };
+ 
+ /*
+@@ -222,11 +224,17 @@ uint64_t loader_recording[3];
+ /* ... and of the sound (/dev/hakios-audio makes one with boot-arg rec_sound). */
+ uint64_t loader_sound[3];
+ uint64_t loader_framebuffer;
++static uint64_t loader_presented __attribute__((aligned(64)));
+ 
+ void
+ loader_set_framebuffer(uint64_t phys)
+ {
+ 	loader_framebuffer = phys;
++	/* A single aligned word prevents ABA when the three pages wrap during USB capture.
++	 * This extension only describes the low 4 GiB scanout reservation on Raphael. */
++	uint64_t next = ((loader_presented >> 32) + 1) << 32;
++	__atomic_store_n(&loader_presented, next | (uint32_t)phys, __ATOMIC_RELEASE);
++	__asm__ volatile ("dc cvac, %0\n dsb sy" : : "r" (&loader_presented) : "memory");
+ 	__asm__ volatile ("dc cvac, %0\n dsb sy" : : "r" (&loader_framebuffer) : "memory");
+ }
+ 
+@@ -237,6 +245,7 @@ struct loader_live loader_live = {
+ 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+ 	.magic3 = 0x334556494c554e58ULL, .framebuffer = &loader_framebuffer,
+ 	.magic4 = CL_LIVE_MAGIC, .computer_link = &computer_link_shared,
++	.magic5 = 0x354556494c554e58ULL, .presented = &loader_presented,
+ };
+ 
+ /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -797,6 +797,7 @@
+ 	uint64_t sound;                 /* (a virtual address too) the same for a recording of the sound */
+ 	uint64_t magic3, framebuffer;   /* current scanout PA, through a kernel virtual pointer */
+ 	uint64_t magic4, computer_link;
++	uint64_t magic5, presented;
+ };
+ 
+ /*
+@@ -3835,27 +3836,31 @@
+ 				return;
+ 			}
+ 			uint64_t at = 0;
+-			if (busy && running_live && running_live->magic3 == 0x334556494c554e58ULL &&
+-			    running_live->framebuffer)
+-				at = running_live->framebuffer + running_slide;
++			if (busy) {
++				if (running_live->magic5 != 0x354556494c554e58ULL || !running_live->presented) {
++					fb_reply("FAIL", "no flip generation");
++					return;
++				}
++				at = running_live->presented + running_slide;
++			}
+ 			int stable = 0;
+-			for (unsigned attempt = 0; attempt < 4 && !stable; attempt++) {
+-				uint64_t front = 0;
++			for (unsigned attempt = 0; attempt < 3 && !stable; attempt++) {
++				uint64_t before = 0;
+ 				if (at) {
+ 					flush_dcache(at, at + 8);
+-					front = *(const volatile uint64_t *)(uintptr_t)at;
++					before = *(const volatile uint64_t *)(uintptr_t)at;
+ 				}
+-				/* Validate against the three addresses used by raphael_display_present. */
+-				if (front && front != SCREEN.base && front != SCREEN.base + 0xa00000 &&
++				uint64_t front = before ? (uint32_t)before : SCREEN.base;
++				if (front != SCREEN.base && front != SCREEN.base + 0xa00000 &&
+ 				    front != SCREEN.base + 2 * 0xa00000) break;
+-				uint64_t t0 = READ_SYSREG(CNTVCT_EL0);
+-				memcpy(p1_snapshot, (const void *)(uintptr_t)(front ? front : SCREEN.base), len);
++				memcpy(p1_snapshot, (const void *)(uintptr_t)front, len);
+ 				__asm__ volatile("dsb sy" ::: "memory");
+ 				if (!at) { stable = 1; break; }
+ 				flush_dcache(at, at + 8);
+-				/* Keep the copy below two 60 Hz periods to exclude a full three-page turn. */
+-				stable = front == *(const volatile uint64_t *)(uintptr_t)at &&
+-				    READ_SYSREG(CNTVCT_EL0) - t0 < READ_SYSREG(CNTFRQ_EL0) / 32;
++				uint64_t after = *(const volatile uint64_t *)(uintptr_t)at;
++				/* Only accept the exact same flip, even when a full rotation
++				 * landed back on the same address. No arbitrary copy-time cap. */
++				stable = before && before == after;
+ 			}
+ 			if (!stable) {
+ 				staged_data = NULL;

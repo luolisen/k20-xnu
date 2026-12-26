@@ -1,0 +1,8 @@
+/redwood/bin/hello_dyn K20-P1-radio
+/redwood/bin/radio-state &
+/redwood/bin/wlan-check passive &
+/redwood/bin/battery_test 3 10 &
+/redwood/bin/camera-count focus &
+sleep 27
+/redwood/bin/camera_avtest
+/redwood/bin/av-controls

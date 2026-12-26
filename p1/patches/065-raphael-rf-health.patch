@@ -1,0 +1,321 @@
+--- a/kernel/bsd/dev/hakios.nas.c
++++ b/kernel/bsd/dev/hakios.nas.c
+@@ -118,12 +118,20 @@
+ 		if (client) {
+ 			client->registration=service[0];client->cs_attach=service[1];client->ps_attach=service[2];
+ 			client->serving_radio=service[4]?service[5]:0;
+-			if (data[0]==2)client->serving_answers++;
++			if (data[0]==2) {
++				client->serving_answers++;client->serving_poll=client->poll;
++				client->reply_registration=service[0];client->reply_radio=client->serving_radio;
++			} else if (!next.registered || client->reply_radio!=client->serving_radio) {
++				client->serving_poll=0;
++			}
+ 		}
+ 	}
+ 	if (signal && (level < -150 || level > -30))signal=false;
+ 	if (signal) {
+-		if (client && data[0]==2)client->signal_answers++;
++		if (client && data[0]==2) {
++			client->signal_answers++;client->signal_poll=client->poll;
++			client->reply_dbm=level;client->signal_radio=radio;
++		}
+ 		next.has_signal = true;
+ 		next.dbm = level;
+ 		next.radio_interface = radio;
+@@ -180,6 +188,9 @@
+ 		client->connected = false;
+ 		client->pending[0]=client->pending[1]=0;
+ 		client->answers=client->serving_answers=client->signal_answers=0;
++		client->poll=client->serving_poll=client->signal_poll=0;
++		client->reply_registration=client->reply_radio=client->signal_radio=0;
++		client->reply_dbm=0;
+ 		client->registration=client->cs_attach=client->ps_attach=client->serving_radio=0;
+ 		client->state = (struct hakios_nas_state){0};
+ 		if (client->changed != NULL) client->changed(client->context, &client->state);
+@@ -214,6 +225,9 @@
+ 	const uint16_t messages[2] = {0x24, 0x4f};
+ 	int error;
+ 	if (client == NULL || client->port == NULL || !client->connected) return -1;
++	client->pending[0]=client->pending[1]=0;
++	if (++client->poll==0)client->poll=1;
++	client->serving_poll=client->signal_poll=0;
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		client->transaction++;
+ 		if (client->transaction == 0) client->transaction++;
+--- a/kernel/bsd/dev/hakios.raphael-sim.h
++++ b/kernel/bsd/dev/hakios.raphael-sim.h
+@@ -93,6 +93,11 @@
+ static uint64_t raphael_sim_began,raphael_sim_poll,raphael_sim_report;
+ static unsigned raphael_sim_round;
+ static struct p1_reg p1_rf;
++static struct p1_rf_cache p1_rf_cache;
++static unsigned p1_rf_visible;
++static uint64_t p1_rf_fault_time;
++static unsigned p1_rf_fault_reads;
++static bool p1_rf_fast_close;
+ static uint64_t p1_rf_report;
+ static enum p1_reg_action p1_rf_pending;
+ static uint32_t p1_rf_dms_ok,p1_rf_dms_bad;
+@@ -107,6 +112,9 @@
+         hakios_wifi_option("modem") || hakios_wifi_option("adsp") ||
+         hakios_wifi_option("uim_switch") || hakios_wifi_option("chg") || raphael_baseband_enabled())return false;
+     p1_rf.mode=-1;p1_rf.test=(uint8_t)v;
++    /* A bounded first-service probe ends on the actual NAS indication.
++     * It never waits for a five-sample streak after a peer failure. */
++    p1_rf.first_service=true;
+     return true;
+ }
+ 
+@@ -261,6 +269,7 @@
+             }
+         }
+ 		if(msg==0x2d && value && value_n==1) {
++			p1_rf_cache.mode_at=now_us();
+ 			if(raphael_modem_mode!=value[0]) printf("raphael-sim: modem-mode=%u (0 online,1 low-power,3 offline)\n",value[0]);
+ 			raphael_modem_mode=value[0];
+ 		} else if(msg==0x2e) printf("raphael-sim: low-power transition acknowledged; RF not requested\n");
+@@ -294,8 +303,9 @@
+ 	if(!arrived) {
+ 		if(q->node==node && q->remote==remote) {
+ 			q->remote=0;q->pending=false;q->responded=false;
+-            if(q==&raphael_dms && p1_rf.test) {
++            if(q==&raphael_dms) {
+                 p1_rf.last=0;p1_rf.qualified=0;p1_rf.mode=-1;raphael_modem_mode=-1;
++                p1_rf_cache.mode_at=0;
+                 p1_reg_close(&p1_rf,now_us(),P1_LOST);
+             }
+ 			if(q==&raphael_uim) {raphael_card_valid=false;raphael_sim_state=raphael_sim_slot=0;raphael_home_clear();}
+@@ -308,11 +318,81 @@
+ 	q->node=node;q->remote=remote;q->instance=instance;
+ 	printf("raphael-sim: service=%#x version=%u instance=%u at %u:%u\n",service,version,instance,node,remote);
+ }
++/* Avoid exporting a cached signal after the peer has stopped responding.
++ * Service indications can remove service immediately. Only an actual matched
++ * pair of replies can refresh the displayed signal. */
++static void p1_rf_publish(uint64_t now,bool changed)
++{
++    struct p1_rf_cache *c=&p1_rf_cache;
++    struct hakios_nas_state x=raphael_nas.state;
++    if (!raphael_nas.connected) {c->service_at=0;c->serving=0;c->pair=0;}
++    if (c->serving!=raphael_nas.serving_answers) {
++        c->service_at=now;c->serving=raphael_nas.serving_answers;
++    }
++    bool healthy=raphael_nas.connected && !raphael_wlan_crashed && !p1_rf_peer_failed;
++    bool sim=raphael_spn_app_type()!=0;
++    if (!x.registered || !sim || !healthy || raphael_modem_mode!=0 || c->radio!=raphael_nas.serving_radio)
++        c->signal_at=0;
++    if (healthy && sim && raphael_modem_mode==0 && hakios_nas_paired(&raphael_nas) && raphael_nas.poll!=c->pair) {
++        c->pair=raphael_nas.poll;c->signal_at=now;c->dbm=x.dbm;
++        c->radio=x.radio_interface;c->bars=x.bars;
++    }
++    unsigned v=p1_rf_visibility(c,now,raphael_modem_mode,healthy,sim,x.registered,raphael_nas.serving_radio);
++    if (!changed && v==p1_rf_visible)return;
++    x.registered=v>=2;x.has_signal=v>=3;x.dbm=x.has_signal?c->dbm:0;
++    x.radio_interface=x.has_signal?c->radio:0;x.bars=x.has_signal?c->bars:0;
++    if(p1_rf_visible>=2 && v<2)printf("p1rf: status invalidated\n");
++    p1_rf_visible=v;
++    hakios_raphael_cellular_commit(v>0,v?&x:NULL);
++}
+ static void
+ raphael_nas_changed(__unused void *context,const struct hakios_nas_state *state)
+ {
+-	hakios_raphael_cellular_commit(raphael_nas.answers!=0,state);
+-	printf("raphael-sim: network registered=%u radio=%u dBm=%d bars=%u\n",state->registered,state->radio_interface,state->dbm,state->bars);
++    p1_rf_publish(now_us(),true);
++    printf("raphael-sim: network registered=%u radio=%u dBm=%d bars=%u\n",state->registered,
++        raphael_nas.serving_radio,p1_rf_visible==3?p1_rf_cache.dbm:0,p1_rf_visible==3?p1_rf_cache.bars:0);
++    if(!state->registered && p1_rf.phase==P1_OBSERVE)p1_rf.registered=0;
++    if(state->registered && p1_rf.first_service && p1_rf.phase==P1_OBSERVE)p1_rf_fast_close=true;
++}
++/* Xiaomi SM8150 smem-id=421, SMEM_SSR_DATA_MSS0=611. Compare against
++ * pre-radio state. No writes, no DIAG, no microdump or subscriber bytes in
++ * the public evidence. Only a changed 421 text goes to the private log. */
++static void p1_rf_fault_snapshot(unsigned stage)
++{
++    static uint32_t initial[2];static bool captured[2];
++    uint8_t buf[256];static const uint32_t items[2]={421,611};
++    for(unsigned i=0;i<2;i++) {
++        uint32_t size=0,offset=smem_item(items[i],&size),n=size<sizeof buf?size:(uint32_t)sizeof buf;
++        uint32_t hash=2166136261u,used=0;
++        bool ok=offset && n && (uint64_t)offset+n<=SMEM_SIZE && smem_peek(offset,buf,n);
++        if(ok)for (uint32_t j=0;j<n;j++) {used+=buf[j]!=0;hash=(hash^buf[j])*16777619u;}
++        if(stage==0){initial[i]=hash;captured[i]=ok;}
++        bool changed=stage && ok && (!captured[i] || initial[i]!=hash);
++        printf("p1rf: smem stage=%u id=%u valid=%u size=%u nonzero=%u changed=%u\n",
++               stage,items[i],ok,size,used,changed);
++        if(i==0 && changed && used) {
++            char line[161];unsigned j=0,run=0;
++            for(;j<n && j<sizeof line-1 && buf[j];j++) {
++                unsigned b=buf[j];
++                run=b>='0' && b<='9'?run+1:0;
++                if(run==6)for(unsigned k=1;k<=5;k++)line[j-k]='#';
++                line[j]=run>=6?'#':b>=32 && b<127?(char)b:' ';
++            }
++            line[j]=0;if(j)printf("p1rf-private: SSR reason %s\n",line);
++        }
++    }
++}
++static void p1_rf_down(uint64_t now)
++{
++    p1_rf_peer_failed=true;p1_rf_fault_time=now;
++    p1_reg_close(&p1_rf,now,P1_FW_DOWN);
++    raphael_card_valid=false;raphael_sim_state=raphael_sim_slot=0;raphael_home_clear();
++    p1_rf_publish(now,true);
++    printf("p1rf: fault early=1 dms=%u serving=%u signal=%u reg=%u age_ms=%u\n",
++           p1_rf_dms_ok,raphael_nas.serving_answers,raphael_nas.signal_answers,raphael_nas.registration,
++           (unsigned)((now-p1_rf.last)/1000));
++    p1_rf_fault_snapshot(1);
++    raphael_sim_poll=0;
+ }
+ static void
+ raphael_sim_close(void)
+@@ -334,7 +414,9 @@
+ {
+     struct p1_reg_sample v={
+         .now=now,.temperature=hakios_battery_temperature(),.serving=raphael_nas.serving_answers,
+-        .registered=raphael_nas.state.registered,.signal=raphael_nas.state.has_signal,
++        .registered=raphael_nas.state.registered,.signal=hakios_nas_paired(&raphael_nas),
++        .signals=raphael_nas.signal_answers,
++        .pair=hakios_nas_paired(&raphael_nas)?raphael_nas.poll:0,
+         .settled=now-raphael_sim_began>=25000000,
+         .ready=p1_rf_link_ready() && raphael_spn_app_type()!=0 && raphael_sim_slot==2 &&
+             raphael_nas.connected && raphael_nas.peer_node==qrtr_peer &&
+@@ -342,8 +424,12 @@
+             raphael_uim.node==qrtr_peer && raphael_operator.node==qrtr_peer &&
+             raphael_nas.peer_port==raphael_operator.remote && !raphael_baseband_enabled()
+     };
+-    enum p1_reg_phase prior=p1_rf.phase;
++    enum p1_reg_phase prior=p1_rf.phase;unsigned observations=p1_rf.observations;
+     enum p1_reg_action action=p1_reg_step(&p1_rf,v);
++    if(p1_rf.observations!=observations && p1_rf.registered)
++        printf("p1rf: pair poll=%u serving=%u signal=%u rat=%u dbm=%d bars=%u streak=%u\n",
++            v.pair,v.serving,v.signals,raphael_nas.serving_radio,raphael_nas.reply_dbm,
++            raphael_nas.state.bars,p1_rf.registered);
+     if(now>=p1_rf_report || prior!=p1_rf.phase || action!=P1_GET) {
+         printf("p1rf: phase=%u test=%u ready=%u qualified=%u mode=%d restrict=%u thermal=%d dms=%u bad=%u serving=%u reg=%u cs=%u ps=%u rat=%u signal=%u dbm=%d bars=%u stable=%u low=%u reason=%u\n",
+             p1_rf.phase,p1_rf.test,v.ready,p1_rf.qualified,p1_rf.mode,p1_rf.restriction,v.temperature,
+@@ -376,16 +462,30 @@
+ 			if(q->local) qrtr_lookup(q->local,q->service,0,0);
+ 		}
+ 		hakios_nas_client_open(&raphael_nas,&qrtr_ops,raphael_nas_changed,NULL);
+-        if(p1_rf_configured())printf("p1rf: single QRTR owner test=%u WDS=0 NV=RAM\n",p1_rf.test);
++        if(p1_rf_configured()) {
++            printf("p1rf: single QRTR owner test=%u WDS=0 NV=RAM\n",p1_rf.test);
++            printf("p1rf: health paired=1 stale_ms=6500 crash_bit=1 first=%u\n",p1_rf.first_service);
++            p1_rf_fault_snapshot(0);
++        }
+         else printf("raphael-sim: persistent UIM/DMS/NAS client on existing MPSS; RF/data off; NV remains RAM-only\n");
+ 	}
+ 	struct raphael_sim_client *clients[]={&raphael_uim,&raphael_dms,&raphael_operator};
+ 	for(unsigned i=0;i<3;i++) if(clients[i]->pending && now>=clients[i]->deadline) {
+ 		printf("raphael-sim: service=%#x msg=%#x timed out\n",clients[i]->service,clients[i]->message);clients[i]->pending=false;
+ 	}
+-	if(raphael_nas.answers!=raphael_nas_answers) {
+-		raphael_nas_answers=raphael_nas.answers;hakios_raphael_cellular_commit(raphael_nas.connected && raphael_nas.answers!=0,&raphael_nas.state);
+-	}
++    if(p1_rf_peer_failed && p1_rf_fault_reads<3) {
++        static const uint32_t delay[]={100000,1000000,5000000};
++        if(now>=p1_rf_fault_time && now-p1_rf_fault_time>=delay[p1_rf_fault_reads])
++            p1_rf_fault_snapshot(2+p1_rf_fault_reads++);
++    }
++    bool changed=raphael_nas.answers!=raphael_nas_answers;
++    if(changed || now>=raphael_sim_poll) {
++        raphael_nas_answers=raphael_nas.answers;
++        p1_rf_publish(now,changed);
++    }
++    if(p1_rf_fast_close && !raphael_dms.pending) {
++        p1_rf_fast_close=false;raphael_sim_poll=0;
++    }
+ 	if(now<raphael_sim_poll) return;raphael_sim_poll=now+1000000ull;
+ 	if(!raphael_dms.pending && raphael_dms.remote) {
+         if(p1_rf.test && p1_rf_tick(now)) { /* one DMS command is now pending */ }
+@@ -395,6 +495,7 @@
+ 			raphael_sim_request(&raphael_dms,0x2e,body,sizeof(body));
+ 		} else raphael_sim_request(&raphael_dms,0x2d,NULL,0);
+ 	}
++    if(p1_rf_peer_failed)return;
+     /* Same NAS endpoint/default primary GW as the serving-state client.
+      * Separate local QRTR port avoids stealing its outstanding responses.
+      * Never blocks UIM status/provisioning and never changes radio power. */
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -197,6 +197,9 @@
+ static uint32_t last_step, pause_ms = 2200, fine, watch_seconds = 3;
+ static uint32_t step;                   /* the one being performed */
+ static volatile bool raphael_wlan_crashed;
++/* Sticky only in the disposable registration profile. A nonresponsive peer
++ * must not make every client spend five seconds waiting for another intent. */
++static volatile bool p1_rf_peer_failed;
+ static uint32_t new_from;               /* the first of the steps that have not been seen to work: they wait */
+ static char last_write[96] = "nothing written";
+ 
+@@ -3294,7 +3297,7 @@
+ 	packet->to_node = to_node;
+ 	packet->to_port = to_port;
+ 	memcpy(packet + 1, data, length);
+-	error = glink_send_mode(packet, (uint32_t)sizeof(*packet) + padded, !nowait);
++	error = glink_send_mode(packet, (uint32_t)sizeof(*packet) + padded, !nowait && !p1_rf_peer_failed);
+ 	kfree_data(packet, sizeof(*packet) + padded);
+ 	qrtr_out += error == 0;
+ 	return error;
+@@ -3742,7 +3745,14 @@
+ 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+ 			if (hakios_is_raphael()) show_words("MPSS changed", &words);
+ 			int wlan = smp2p_entry(&words, "wlan");
+-			if (hakios_is_raphael() && wlan >= 0 && (words.entry[wlan].value & 2)) raphael_wlan_crashed = true;
++			if (hakios_is_raphael() && wlan >= 0 && (words.entry[wlan].value & 2)) {
++				raphael_wlan_crashed = true;
++				if (p1_rf.test && !p1_rf_peer_failed) {
++					lck_mtx_lock(&qrtr_calling);
++					p1_rf_down(now_us());
++					lck_mtx_unlock(&qrtr_calling);
++				}
++			}
+ 			last = words;
+ 			dsp_listen(&words);
+ 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
+@@ -3770,7 +3780,7 @@
+ 		}
+ 		lck_mtx_lock(&qrtr_calling);
+ 		qrtr_fresh();
+-        if(hakios_is_raphael())ripa_data_tick();
++        if(hakios_is_raphael() && !p1_rf_peer_failed)ripa_data_tick();
+ 		if(hakios_is_raphael() && raphael_baseband_enabled()) {
+             raphael_baseband_poll();
+         }
+@@ -5284,7 +5294,7 @@
+  * Require the actual running transport and four volatile RMTFS snapshots. */
+ static bool p1_rf_link_ready(void)
+ {
+-    if (!ripa_qmi.started || !ripa_qmi.published || !ripa_qmi.handshake ||
++    if (raphael_wlan_crashed || p1_rf_peer_failed || !ripa_qmi.started || !ripa_qmi.published || !ripa_qmi.handshake ||
+         !ripa_qmi.init_accepted || !ripa_qmi.registered || !ripa_qmi.complete_sent ||
+         !ripa_qmi.uc_ready || !ripa_qmi.data_started || ripa_qmi.data_failed ||
+         !ripa_qmi.wan_allowed || !ripa_qmi.config_accepted || !ripa_qmi.ul_cached ||
+--- a/kernel/bsd/sys/hakios.nas.h
++++ b/kernel/bsd/sys/hakios.nas.h
+@@ -35,9 +35,23 @@
+ 	uint32_t answers;       /* valid status answers and indications */
+ 	uint16_t pending[2];     /* exact transactions for 0x24 and 0x4f */
+ 	uint32_t serving_answers, signal_answers;
++	/* Only replies advance poll identity. Unsolicited notifications can
++	 * revoke service but cannot promote a cached sample into a fresh pair. */
++	uint32_t poll, serving_poll, signal_poll;
++	uint8_t reply_registration, reply_radio, signal_radio;
++	int16_t reply_dbm;
+ 	uint8_t registration,cs_attach,ps_attach,serving_radio;
+ 	bool connected;
+ };
++
++static inline bool hakios_nas_paired(const struct hakios_nas_client *c)
++{
++	return c && c->connected && c->poll && c->serving_poll==c->poll && c->signal_poll==c->poll &&
++	    c->reply_registration==1 && c->registration==1 && c->state.registered &&
++	    c->reply_radio && c->reply_radio==c->signal_radio && c->reply_radio==c->serving_radio &&
++	    c->state.has_signal && c->state.radio_interface==c->signal_radio && c->state.dbm==c->reply_dbm &&
++	    c->reply_dbm>=-150 && c->reply_dbm<=-30 && c->state.bars>=1 && c->state.bars<=4;
++}
+ 
+ int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,
+     void (*changed)(void *, const struct hakios_nas_state *), void *context);

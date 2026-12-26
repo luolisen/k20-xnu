@@ -1,0 +1,57 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4249,6 +4249,7 @@
+ #include "hakios.raphael-motor.h"
+ #include "p1-lift.inc"
+ #include "p1-lift-gates.inc"
++#include "p1-pilot.inc"
+ #include "hakios.raphael-front-capture-clocks.h"
+ #include "hakios.raphael-front-phy.h"
+ #include "hakios.raphael-front-frame.h"
+@@ -4270,6 +4271,7 @@
+ 				if (hall == 1) p1_hall_inspect();
+ 				else if (hall == 4) { (void)p1_lift_observe(); return; }
+ 				else if (hall == 5) { (void)p1_guard_test(); return; }
++				else if (hall == 6) { (void)p1_pilot_test(); return; }
+ 				else if (!p1_hall_probe(hall)) return;
+ 			}
+ 			uint32_t front_probe = 0;
+--- a/kernel/bsd/dev/hakios.raphael-motor.h
++++ b/kernel/bsd/dev/hakios.raphael-motor.h
+@@ -217,30 +217,12 @@
+     return restored;
+ }
+ 
++/* No open-loop travel in any P1 path. Use the separately guarded diagnostic
++ * for the first short stroke. Reject the old shot/session boot arguments. */
+ static bool
+ raphael_motor_move(bool up)
+ {
+-    if (!raphael_motor.ready || raphael_motor.fault || raphael_motor.up == up) return false;
+-    raphael_motor.dirty = true;
+-    bool ok = raphael_probe_gpio(&raphael_motor.gpio[2], false) &&
+-        raphael_probe_gpio(&raphael_motor.gpio[0], false) &&
+-        raphael_probe_gpio(&raphael_motor.gpio[1], true) &&
+-        raphael_probe_gpio(&raphael_motor.gpio[3], !up) &&
+-        raphael_probe_gpio(&raphael_motor.gpio[4], true);
+-    /* LV/MV FUNC1 selector is 2 (normal=0, paired=1). */
+-    uint8_t pin[] = {1,1,5,2,3,0x80};
+-    for (unsigned i = 0; i < 6 && ok; i++)
+-        ok = raphael_motor_write(&raphael_motor.pin, raphael_motor_pin_regs[i], pin[i]);
+-    spin_us(1000);
+-    if (ok) ok = raphael_motor_pwm(625000) && raphael_probe_gpio(&raphael_motor.gpio[2], true);
+-    if (ok) { wait_ms(50); ok = raphael_motor_pwm(52083); }
+-    if (ok) { wait_ms(up ? 720 : 725); ok = raphael_motor_pwm(625000); }
+-    if (ok) wait_ms(50);
+-    bool stopped = raphael_probe_gpio(&raphael_motor.gpio[2], false);
+-    stopped = raphael_motor_write(&raphael_motor.pwm, 0x46, (raphael_motor.pwm_saved[6] & ~0x86u) |
+-        (raphael_motor.subtype == 0x0b ? 0u : 4u)) && stopped;
+-    if (ok && stopped) raphael_motor.up = up;
+-    else { raphael_motor.fault = true; raphael_motor_emergency_stop(); }
+-    say("raphael-motor: direction=%s sequence=%u stopped=%u; mechanical position needs observation\n", up ? "UP" : "DOWN", ok, stopped);
+-    return ok && stopped;
+-}
++    (void)up;
++    raphael_motor_emergency_stop();
++    return false;
++}

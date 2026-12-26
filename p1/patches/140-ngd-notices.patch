@@ -1,0 +1,14 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -3329,6 +3329,11 @@
+ 		}
+ 		if (p1_slim_mode >= 6 && hakios_is_raphael()) p1_codec_supply_observe();
+ 		p1_slim_probe();
++		if (p1_slim_mode == 9 && hakios_is_raphael()) {
++			tell("P1ngdirq: bits=%u reconfig=%u change=%u pending=%u bad=%u first=%u\n",
++			    p1_wcd_irq.observed,p1_wcd_irq.reconfigs,p1_wcd_irq.changes,p1_wcd_irq.between,
++			    p1_wcd_irq.last_bad,p1_wcd_irq.first_tid);
++		}
+ 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
+ 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, hakios.mic.c) */
+ 		if (!hakios_is_raphael()) battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */

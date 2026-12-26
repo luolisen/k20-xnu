@@ -1,0 +1,71 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -444,6 +444,9 @@
+     uint64_t capture_start, capture_end;
+ #ifdef P1_CAMERA_CPU
+     uint64_t cpu0, cpu1, cpu2;
++#ifdef P1_CAMERA_QUEUE
++    int core0, core1, core2;
++#endif
+ #endif
+ };
+ #endif
+@@ -1194,6 +1197,7 @@
+ #endif
+ #ifdef P1_CAMERA_QUEUE
+ #include "camera-queue.inc"
++#include "camera-source.inc"
+ #endif
+ 
+ #ifdef P1_CAMERA_LATENCY
+@@ -1329,6 +1333,9 @@
+         if (out == &s->out[0]) {
+             if (!out->rate_frames || camera_interval_ms(out->rate_last,delivered_at) >= 100)
+                 log_callback(out,f->sequence,pool_begin,pool_end,began,prepared,rendered,callback_begin,delivered_at);
++#ifdef P1_CAMERA_QUEUE
++            p1_queue_source(out,f->sequence,delivered_at,pts);
++#endif
+             out->previous_sequence=f->sequence;
+             out->previous_refused=out->refused;
+         }
+@@ -1956,12 +1963,18 @@
+ 
+ #ifdef P1_CAMERA_CPU
+         uint64_t cpu0 = camera_worker_ns();
++#ifdef P1_CAMERA_QUEUE
++        int core0=p1_queue_cpu();
++#endif
+ #endif
+ 		isp_measure(&isp, f, raw, &st);
+ 		isp_awb(&isp, &st);
+ 		uint64_t measured = mach_absolute_time();
+ #ifdef P1_CAMERA_CPU
+         uint64_t cpu1 = camera_worker_ns();
++#ifdef P1_CAMERA_QUEUE
++        int core1=p1_queue_cpu();
++#endif
+ #endif
+ 		if (f->sensor != tuned_for) {
+ 			tuned_for = f->sensor;
+@@ -2018,6 +2031,9 @@
+ 		uint64_t controlled = mach_absolute_time();
+ #ifdef P1_CAMERA_CPU
+         uint64_t cpu2 = camera_worker_ns();
++#ifdef P1_CAMERA_QUEUE
++        int core2=p1_queue_cpu();
++#endif
+ #endif
+ 		s->frames++;
+ 		if (s->frames <= 3) {
+@@ -2088,7 +2104,10 @@
+                 loop_begin,read_begin,read_end,measured,controlled,metadata_done,lock_begin,lock_acquired,
+                 capture_begin,prefetched ? capture_end : read_end,
+ #ifdef P1_CAMERA_CPU
+-                cpu0,cpu1,cpu2
++                cpu0,cpu1,cpu2,
++#ifdef P1_CAMERA_QUEUE
++                core0,core1,core2
++#endif
+ #endif
+             };
+ #endif

@@ -1,0 +1,123 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -324,7 +324,7 @@
+  * our item its own and never said "up" --, and qcom,smem-id of qcom,lpass@3700000).
+  */
+ #include "p1-slpi-layout.h"
+-static bool p1_sensor_edge;
++static bool p1_sensor_edge,p1_rpc_enabled;
+ static volatile bool p1_slpi_cancel;
+ static vm_offset_t p1_slpi_apcs;
+ static uint32_t p1_slpi_lookup(uint32_t,uint32_t *);
+@@ -1905,7 +1905,8 @@
+  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
+  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
+  */
+-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
++#include "p1-srpc-layout.h"
++enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_SRPC, CHANNELS };
+ 
+ struct glink_channel {
+ 	const char *name;
+@@ -1923,7 +1924,7 @@
+ 	struct {
+ 		uint32_t size, fill;
+ 		uint8_t *data;
+-	} our_intents[24];                      /* what the DSP may send into; an intent's number is its place here + 1 */
++	} our_intents[P1_SRPC_INTENTS];                      /* what the DSP may send into; an intent's number is its place here + 1 */
+ 	uint32_t our_intent_count;
+ 	struct glink_packet *first, *last;      /* received, in order */
+ };
+@@ -1939,6 +1940,7 @@
+ 	char others[4][33];                     /* the channels the DSP opens that nobody here speaks (for the log) */
+ } glink = {
+ 	.channel = {
++		[CHANNEL_SRPC] = { .name = P1_SRPC_NAME, .ours = 4, .intents = { { P1_SRPC_INTENT_BYTES, P1_SRPC_INTENTS } } },
+ 		[CHANNEL_QRTR] = { .name = "IPCRTR", .ours = 1, .intents = { { 0x800, 5 }, { 0x2000, 3 }, { 0x4400, 2 } } },
+ 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
+ 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
+@@ -2081,7 +2083,8 @@
+ {
+ 	uint32_t words[2] = { size, channel->our_intent_count + 1 }, i = channel->our_intent_count;
+ 
+-	if (i >= sizeof(channel->our_intents) / sizeof(channel->our_intents[0]) || size == 0 || size > 0x10000) {
++	if (i >= (channel==&glink.channel[CHANNEL_SRPC]?P1_SRPC_INTENTS:24u) || size == 0 || size > 0x10000 ||
++	    (channel==&glink.channel[CHANNEL_SRPC] && (size!=P1_SRPC_INTENT_BYTES || glink_room()<16))) {
+ 		return false;
+ 	}
+ 	if (channel->our_intents[i].data == NULL || channel->our_intents[i].size != size) {
+@@ -2166,7 +2169,8 @@
+ 			glink_advance(length);
+ 			channel = NULL;
+ 			for (unsigned c = 0; c < CHANNELS; c++) {
+-				if ((!p1_sensor_edge || c==CHANNEL_QRTR) && strcmp(name, glink.channel[c].name) == 0) {
++				if ((p1_sensor_edge ? (c==CHANNEL_QRTR || (c==CHANNEL_SRPC && p1_rpc_enabled)) : c!=CHANNEL_SRPC) &&
++				    strcmp(name, glink.channel[c].name) == 0) {
+ 					channel = &glink.channel[c];
+ 				}
+ 			}
+@@ -2311,7 +2315,7 @@
+ 				    channel->name, channel->ours, channel->theirs);
+ 				for (unsigned i = 0; i < 3; i++) {
+ 					for (unsigned n = 0; n < channel->intents[i].count; n++) {
+-						glink_offer(channel, channel->intents[i].size);
++						if (!glink_offer(channel, channel->intents[i].size) && c==CHANNEL_SRPC) {glink.broken=true;return;}
+ 					}
+ 				}
+ 			}
+@@ -2371,7 +2375,11 @@
+ 	}
+ 	channel->their_intents[found].in_use = true;
+ 	header.message.param2 = channel->their_intents[found].id;
+-	glink_put(&header, sizeof(header), data, length);
++	if (!glink_put(&header, sizeof(header), data, length)) {
++		channel->their_intents[found].in_use=false;
++		lck_mtx_unlock(&glink_lock);
++		return EAGAIN;
++	}
+ 	lck_mtx_unlock(&glink_lock);
+ 	return 0;
+ }
+@@ -2439,6 +2447,7 @@
+ #include "p1-pcm.inc"
+ #include "p1-slim.inc"
+ #include "p1-ssc-client.inc"
++#include "p1-srpc-client.inc"
+ 
+ extern bool hakios_raphael_codec_supply(unsigned, uint32_t [6]);
+ extern bool hakios_raphael_tavil_window(unsigned *);
+@@ -3066,6 +3075,8 @@
+ 			}
+ 			if (from == CHANNEL_QRTR) {
+ 				qrtr_input(packet->data, packet->length);
++			} else if (from == CHANNEL_SRPC) {
++				p1_rpc_input(packet->data, packet->length);
+ 			} else if (from == CHANNEL_PMIC) {
+ 				battmgr_input(packet->data, packet->length);
+ 			} else {
+@@ -3098,6 +3109,13 @@
+ 		struct glink_channel *channel = &glink.channel[c];
+ 
+ 		channel->open = false;
++		if (c==CHANNEL_SRPC && !link_runs) {
++			for (unsigned i=0;i<channel->our_intent_count;i++) {
++				if (channel->our_intents[i].data) kfree_data(channel->our_intents[i].data,channel->our_intents[i].size);
++			}
++			bzero(channel->our_intents,sizeof(channel->our_intents));
++			channel->our_intent_count=0;
++		}
+ 		while ((packet = channel->first) != NULL) {
+ 			channel->first = packet->next;
+ 			kfree_data(packet, sizeof(*packet) + packet->length);
+@@ -3424,8 +3442,9 @@
+ 
+ 	uint32_t survey = 0;
+ 	if (PE_parse_boot_argn("p1_slpi", &survey, sizeof(survey))) {
+-		p1_sensor_edge = (survey==2 || survey==3) && p1_slpi_allowed();
+-		p1_ssc.enabled = survey==3 && p1_sensor_edge;
++		p1_sensor_edge = (survey>=2 && survey<=4) && p1_slpi_allowed();
++		p1_ssc.enabled = survey>=3 && p1_sensor_edge;
++		p1_rpc_enabled = survey==4 && p1_sensor_edge;
+ 		p1_slpi_survey_start();
+ 		return;
+ 	}

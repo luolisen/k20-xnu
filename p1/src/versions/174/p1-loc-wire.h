@@ -1,0 +1,296 @@
+/* QMI LOC v02, wire definitions checked by gnss_inputs.py. No floats in XNU.
+ * DMS, NAS and WDS are outside this client. */
+#ifndef P1_LOC_WIRE_H
+#define P1_LOC_WIRE_H
+#include "p1-loc-batch.h"
+enum { P1_LOC_SERVICE=16, P1_LOC_REG=0x21, P1_LOC_START=0x22, P1_LOC_STOP=0x23,
+       P1_LOC_POS=0x24, P1_LOC_SV=0x25, P1_LOC_ENGINE=0x2b, P1_LOC_MEAS=0x86, P1_LOC_REPORTS=0x88, P1_LOC_SESSION=1,
+       P1_LOC_ORIGIN=0x36, P1_LOC_VALIDITY=0x37, P1_LOC_SYSTEMS=0xbf };
+struct p1_loc_capabilities {
+    uint32_t max_file,chunk,servers,https,provider,format,board_domains,board_urls;
+    uint32_t known,enabled,unsupported,disabled,other;
+    uint64_t since;
+    uint16_t hours;
+};
+struct p1_loc_event {
+    uint32_t status,tech,accuracy,engine,visible,tracking,signal,used;
+    uint64_t utc,lat,lon;
+    uint16_t message,tx,result,error;
+    uint8_t kind,session;
+    bool coords,valid,has_status,has_session,listed,has_value;
+    uint32_t value,cn_valid,sv_flags,search;
+    bool expanded,nmea_long;
+    struct p1_nmea_epoch epoch;
+    uint32_t constellation,observations,tracking_meas,fresh,cn10,excluded,clocks,metrics,meas_signal;
+    uint32_t eph,alm,sv_systems,track_systems,code,edge,ms_known;
+    int32_t agc100,bp100;
+    uint8_t part,parts;
+    struct p1_loc_capabilities caps;
+};
+static inline bool p1_loc_readonly(uint16_t msg) {
+    return msg==P1_LOC_ORIGIN || msg==P1_LOC_VALIDITY || msg==P1_LOC_SYSTEMS;
+}
+static inline size_t p1_loc_read_request(uint8_t *m,size_t cap,uint16_t tx,uint16_t msg) {
+    if (!p1_loc_readonly(msg) || !tx || cap<7) return 0;
+    m[0]=0;m[1]=(uint8_t)tx;m[2]=(uint8_t)(tx>>8);m[3]=(uint8_t)msg;m[4]=m[5]=m[6]=0;
+    return 7;
+}
+/* Only compare exact public service names. No arbitrary URL is logged,
+ * retained or used as a download target. Unrecognized URLs remain unknown. */
+static inline bool p1_loc_servers(struct p1_loc_capabilities *c,const uint8_t *p,unsigned n) {
+    if (!n || p[0]>3) return false;
+    c->servers=p[0];
+    unsigned pos=1;
+    for (unsigned i=0;i<c->servers;i++) {
+        if (pos>=n) return false;
+        unsigned len=p[pos++];
+        if (len>n-pos) return false;
+        const uint8_t *s=p+pos;pos+=len;
+        if (len && !s[len-1]) len--;
+        unsigned prefix=0;
+        if (len>=8 && !memcmp(s,"https://",8)) {prefix=8;c->https|=1u<<i;}
+        else if (len>=7 && !memcmp(s,"http://",7)) prefix=7;
+        if (!prefix || len-prefix<10) continue;
+        s+=prefix;len-=prefix;
+        /* Native SM8150 vendor client. An unknown filename is never a match.
+         * IDs 9..11 encode path1..path3. Formats 4 and 7 are distinct. */
+        if (prefix==8 && len>=20 && !memcmp(s,"path",4) && s[4]>='1' && s[4]<='3' &&
+            !memcmp(s+5,".xtracloud.net/",15)) {
+            c->board_domains|=1u<<i;
+            const char *name[]={"xtra3grcej.bin","xtra3Mgrbeji.bin"};
+            for (unsigned k=0;k<2;k++) {
+                if (len-20!=strlen(name[k]) || memcmp(s+20,name[k],len-20)) continue;
+                c->board_urls|=1u<<i;
+                c->provider|=(8u+(unsigned)(s[4]-'0'))<<(i*4);
+                c->format|=(k?7u:4u)<<(i*4);
+            }
+            continue;
+        }
+        if (memcmp(s,"xtrapath",8) || s[8]<'1' || s[8]>'3') continue;
+        unsigned id=s[8]-'0';
+        s+=9;len-=9;
+        const char *domains[]={".izatcloud.net/",".xtracloud.net/"};
+        const char *files[]={"xtra.bin","xtra2.bin","xtra3grc.bin","xtra3grcej.bin","xtra3grcjs.bin","xtra3grcejh.bin"};
+        for (unsigned dom=0;dom<2;dom++) {
+            unsigned d=(unsigned)strlen(domains[dom]);
+            if (len<=d || memcmp(s,domains[dom],d)) continue;
+            for (unsigned k=0;k<sizeof(files)/sizeof(files[0]);k++) {
+                if (len-d!=strlen(files[k]) || memcmp(s+d,files[k],len-d)) continue;
+                c->provider|=(id+4*dom)<<(i*4);c->format|=(k+1)<<(i*4);
+            }
+        }
+    }
+    return pos==n;
+}
+/* Qualcomm LocApiV02::convertJammerIndicator tests bpMetricDb, then
+ * reports -bpMetricDb / 100. Keep the raw AGC lane separate. */
+static inline bool p1_loc_metric_ok(int32_t value) {
+    return value!=0x7fffffff;
+}
+/* A 255 s positionReportTimeout ends one fix request. In periodic mode
+ * observe the next report before deciding whether the session went idle. */
+struct p1_loc_cycle {
+    uint64_t awaiting;
+    unsigned timeouts,continued,restarts;
+    bool restart;
+};
+static inline bool p1_loc_cycle_report(struct p1_loc_cycle *c,uint32_t status,uint64_t now) {
+    if (status>1 && status!=3) {c->awaiting=0;return false;}
+    if (c->awaiting) c->continued++;
+    c->awaiting=0;
+    if (status==3) { c->timeouts++; c->awaiting=now; }
+    return true;
+}
+static inline bool p1_loc_cycle_idle(struct p1_loc_cycle *c,uint64_t now) {
+    if (!c->awaiting || now<c->awaiting || now-c->awaiting<8000000ull) return false;
+    c->awaiting=0;
+    c->restart=c->restarts<2;
+    return true;
+}
+static inline uint16_t p1_loc_u16(const uint8_t *p) {
+    return (uint16_t)(p[0]|(uint16_t)p[1]<<8);
+}
+static inline uint32_t p1_loc_u32(const uint8_t *p) {
+    return p1_loc_u16(p)|(uint32_t)p1_loc_u16(p+2)<<16;
+}
+static inline uint64_t p1_loc_u64(const uint8_t *p) {
+    return p1_loc_u32(p)|(uint64_t)p1_loc_u32(p+4)<<32;
+}
+/* QMI_LOC_SET_GNSS_CONSTELL_REPORT_CONFIG. Per-client report mask
+ * only, without touching the constellation engine or aiding data. */
+static inline size_t p1_loc_reports(uint8_t *out,size_t room,uint16_t tx,bool enable) {
+    if (!tx || room<18) return 0;
+    uint8_t msg[18]={0,(uint8_t)tx,(uint8_t)(tx>>8),P1_LOC_REPORTS,0,11,0,0x10,8,0};
+    if (enable) msg[10]=0x1f; /* GPS, GLO, BDS, GAL, QZSS */
+    for (unsigned i=0;i<sizeof(msg);i++) out[i]=msg[i];
+    return sizeof(msg);
+}
+static inline size_t p1_loc_request(uint8_t *out,size_t room,uint16_t tx,uint16_t msg,bool off) {
+    /* Register position + SV + engine, no raw NMEA, no network requests.
+     * Periodic standalone client with a one-second reporting interval.
+     * No change to the persistent or global operation mode. */
+    static const uint8_t reg[]={1,8,0,0x83,0,0,0,0,0,0,0};
+    /* Horizontal accuracy defaults to LOW without TLV 0x11. */
+    static const uint8_t start[]={1,1,0,P1_LOC_SESSION,0x10,4,0,1,0,0,0,0x11,4,0,3,0,0,0,
+                                  0x12,4,0,1,0,0,0,0x13,4,0,0xe8,3,0,0};
+    const uint8_t *bytes=msg==P1_LOC_REG?reg:start;
+    size_t n=msg==P1_LOC_REG?sizeof(reg):msg==P1_LOC_START?sizeof(start):msg==P1_LOC_STOP?4:0;
+    if (!tx || !n || room<7+n || (off && msg!=P1_LOC_REG)) return 0;
+    out[0]=0;out[1]=(uint8_t)tx;out[2]=(uint8_t)(tx>>8);out[3]=(uint8_t)msg;
+    out[4]=0;out[5]=(uint8_t)n;out[6]=0;
+    for (size_t i=0;i<n;i++) out[7+i]=bytes[i];
+    if (off) out[10]=0;
+    return 7+n;
+}
+static inline bool p1_loc_parse(const uint8_t *m,size_t n,struct p1_loc_event *out) {
+    if (n<7 || n-7!=p1_loc_u16(m+5) || (m[0]!=2 && m[0]!=4)) return false;
+    struct p1_loc_event e={0};
+    e.kind=m[0];e.message=p1_loc_u16(m+3);e.tx=p1_loc_u16(m+1);
+    uint32_t seen[8]={0};
+    const uint8_t *sentences=NULL;
+    unsigned sentence_bytes=0;
+    for (size_t at=7;at<n;) {
+        if (n-at<3) return false;
+        unsigned t=m[at],len=p1_loc_u16(m+at+1);at+=3;
+        uint32_t mask=1u<<(t&31);
+        if (len>n-at || (seen[t>>5]&mask)) return false;
+        seen[t>>5]|=mask;
+        const uint8_t *p=m+at;at+=len;
+        if (e.kind==2) {
+            if (t==2) {
+                if (len!=4) return false;
+                e.result=p1_loc_u16(p);e.error=p1_loc_u16(p+2);
+            }
+        } else if ((p1_loc_readonly(e.message) || e.message==P1_LOC_REPORTS || e.message==P1_LOC_MODE || e.message==P1_LOC_TIME || e.message==P1_LOC_GET_LOCK || e.message==P1_LOC_GET_MODE) && t==1) {
+            if (len!=4) return false;
+            e.status=p1_loc_u32(p);e.has_status=true;
+        } else if (e.message==P1_LOC_ORIGIN && t==0x10) {
+            if (len!=8) return false;
+            e.caps.max_file=p1_loc_u32(p);e.caps.chunk=p1_loc_u32(p+4);
+        } else if (e.message==P1_LOC_ORIGIN && t==0x11) {
+            if (!p1_loc_servers(&e.caps,p,len)) return false;
+        } else if (e.message==P1_LOC_VALIDITY && t==0x10) {
+            if (len!=10) return false;
+            e.caps.since=p1_loc_u64(p);e.caps.hours=p1_loc_u16(p+8);
+        } else if (e.message==P1_LOC_SYSTEMS && t>=0x10 && t<=0x15) {
+            if (len!=4) return false;
+            uint32_t bit=1u<<(t-0x10),v=p1_loc_u32(p);
+            e.caps.known|=bit;
+            if (v<=2) e.caps.enabled|=bit;
+            else if (v==100) e.caps.unsupported|=bit;
+            else if (v>=101 && v<=103) e.caps.disabled|=bit;
+            else e.caps.other|=bit;
+        } else if ((e.message==P1_LOC_GET_LOCK || e.message==P1_LOC_GET_MODE) && t==0x10) {
+            if (len!=4) return false;
+            e.value=p1_loc_u32(p);e.has_value=true;
+        } else if (e.message==P1_LOC_NMEA && (t==1 || t==0x10)) {
+            /* Qualcomm v02 permits an empty mandatory nmea field followed
+             * by expandedNmea (or the reverse order). Never double count. */
+            if (len>(t==1?200u:4095u)) return false;
+            if (len && !(len==1 && !p[0])) {
+                if (sentences) return false;
+                sentences=p;sentence_bytes=len;e.nmea_long=t==0x10;
+            }
+        } else if (e.message==P1_LOC_ENGINE && t==1) {
+            if (len!=4) return false;
+            e.engine=p1_loc_u32(p);
+        } else if (e.message==P1_LOC_SV && (t==0x10 || t==0x11)) {
+            unsigned stride=t==0x10?28u:29u;
+            if (!len || p[0]>(t==0x10?80u:176u) || len!=1u+stride*p[0]) return false;
+            /* The expanded record appends gloFrequency. The normal array
+             * may describe the same satellites. Prefer the expanded view. */
+            if (e.expanded || (t==0x11 && !p[0] && e.listed)) continue;
+            e.expanded=t==0x11 && p[0];e.visible=p[0];e.listed=true;
+            e.cn_valid=e.sv_flags=e.search=e.tracking=e.signal=0;
+            e.eph=e.alm=e.sv_systems=e.track_systems=0;
+            for (unsigned i=0;i<e.visible;i++) {
+                const uint8_t *sv=p+1+stride*i;
+                uint32_t flags=p1_loc_u32(sv),cn=p1_loc_u32(sv+24);
+                uint32_t sys=p1_loc_u32(sv+4);
+                unsigned bit=(flags&1) && sys && sys<=8 ? 1u<<(sys-1):0;
+                e.sv_systems|=bit;
+                if ((flags&16) && (sv[15]&1)) e.eph++;
+                if ((flags&16) && (sv[15]&2)) e.alm++;
+                e.sv_flags|=flags;
+                e.cn_valid+=(flags&128)!=0;
+                if ((flags&8) && p1_loc_u32(sv+11)==2) e.search++;
+                if ((flags&8) && p1_loc_u32(sv+11)==3) { e.tracking++;e.track_systems|=bit; }
+                if ((flags&128) && cn && cn<0x7f800000u) e.signal++;
+            }
+        } else if (e.message==P1_LOC_MEAS) {
+            /* Qualcomm v02 mandatory sequence and constellation. Read only
+             * aggregate acquisition indicators. Never retain times or IDs. */
+            if (t==1 || t==2) {
+                if (len!=1) return false;
+                if (t==1) e.part=p[0]; else e.parts=p[0];
+            } else if (t==3) {
+                if (len!=4) return false;
+                e.constellation=p1_loc_u32(p);
+            } else if (t==0x10) {
+                e.clocks=len!=0;
+            } else if (t==0x1f) {
+                if (len!=8) return false;
+                e.metrics=1;
+                e.agc100=(int32_t)p1_loc_u32(p);e.bp100=(int32_t)p1_loc_u32(p+4);
+            } else if (t==0x1b || t==0x2e) {
+                /* QMI IDL 66 contains a 25-byte time/speed subrecord (65).
+                 * The 64-bit status masks begin at byte 11, then 19. */
+                if (!len || p[0]>(t==0x1b?16u:8u) || len!=1u+90u*p[0]) return false;
+                e.observations+=p[0];
+                for (unsigned i=0;i<p[0];i++) {
+                    const uint8_t *sv=p+1+90*i;
+                    uint64_t valid=p1_loc_u64(sv+11),status=p1_loc_u64(sv+19);
+                    if (status&0xffc0000000000000ull) { e.excluded++; continue; }
+                    unsigned cn=p1_loc_u16(sv+27);
+                    e.tracking_meas+=p1_loc_u32(sv+3)==3;
+                    e.fresh+=(valid&status&0x08000000ull)!=0;
+                    e.code+=(valid&status&1)!=0;
+                    e.ms_known+=(valid&status&4)!=0;
+                    e.edge+=(valid&status&8)!=0;
+                    if (cn) e.meas_signal++;
+                    if (cn>e.cn10) e.cn10=cn;
+                }
+            }
+        } else if (e.message==P1_LOC_POS) {
+            switch(t) {
+                case 1: if (len!=4) return false; e.has_status=true;e.status=p1_loc_u32(p);break;
+                case 2: if (len!=1) return false; e.has_session=true;e.session=p[0];break;
+                case 0x10: if (len!=8) return false; e.lat=p1_loc_u64(p);break;
+                case 0x11: if (len!=8) return false; e.lon=p1_loc_u64(p);break;
+                case 0x12: if (len!=4) return false; e.accuracy=p1_loc_u32(p);break;
+                case 0x23: if (len!=4) return false; e.tech=p1_loc_u32(p);break;
+                case 0x25: if (len!=8) return false; e.utc=p1_loc_u64(p);break;
+                case 0x2c: case 0x36:
+                    if (!len || p[0]>(t==0x2c?80u:176u) || len!=1u+2u*p[0]) return false;
+                    if (t==0x36 || !e.used) e.used=p[0];
+                    break;
+                default: break;
+            }
+        }
+    }
+    if (e.kind==2) {
+        if (!(seen[0]&4) || !e.tx) return false;
+    } else if (e.message==P1_LOC_POS) {
+        if (!e.has_status || !e.has_session || e.session!=P1_LOC_SESSION) return false;
+        e.coords=(seen[0]&0x30000)==0x30000 &&
+            (e.lat&0x7fffffffffffffffull)<=0x4056800000000000ull &&
+            (e.lon&0x7fffffffffffffffull)<=0x4066800000000000ull;
+        e.valid=!e.status && e.coords && e.accuracy>=0x00800000u && e.accuracy<0x7f800000u &&
+            e.utc && (e.tech&1) && !(e.tech&0x830) && e.used>0;
+    } else if (e.message==P1_LOC_MEAS) {
+        if ((seen[0]&14)!=14 || !e.parts || e.part>e.parts) return false;
+    } else if (e.message==P1_LOC_ENGINE) {
+        if (e.engine!=1 && e.engine!=2) return false;
+    } else if (e.message==P1_LOC_SV) {
+        /* Empty sky can omit the optional list. Distinguish missing from zero. */
+        if (!e.listed && !(seen[0]&2)) return false;
+    } else if (e.message==P1_LOC_GET_LOCK || e.message==P1_LOC_GET_MODE) {
+        if (!e.has_status || (!e.status && !e.has_value)) return false;
+    } else if (p1_loc_readonly(e.message) || e.message==P1_LOC_REPORTS || e.message==P1_LOC_MODE || e.message==P1_LOC_TIME) {
+        if (!e.has_status) return false;
+    } else if (e.message==P1_LOC_NMEA) {
+        if (!(seen[0]&2) || !sentences || !p1_nmea_batch(sentences,sentence_bytes,&e.epoch)) return false;
+    } else return false;
+    *out=e;return true;
+}
+#endif

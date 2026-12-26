@@ -1,0 +1,46 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -2813,6 +2813,9 @@
+ 
+ #include "p1-ufs-cache.inc"
+ #include "p1-lab-data.inc"
++#ifndef P1_UEFI_STORE
++#include "p1-inline.inc"
++#endif
+ #include "p1-rtc.inc"
+ #include "p1-store-media.inc"
+ 
+@@ -2916,8 +2919,12 @@
+     int shadow=0;
+ #ifndef P1_UEFI_STORE
+     p1_cut_buffer=NULL;p1_cut_armed=p1_cut_saved=p1_cut_replay=0;
+-    int cut=0;
++    int cut=0,inline_seed=0;
+     for(const char *p=pi.cmdline;*p;p++){
++        if((p==pi.cmdline || p[-1]==' ') && starts_with(p,"p1_inline=")){
++            if(inline_seed || p[10]!='1' || (p[11] && p[11]!=' ') || !pi.lab_map)return 0;
++            inline_seed=1;
++        }
+         if((p==pi.cmdline || p[-1]==' ') && starts_with(p,"p1_cut=")){
+             if(cut || (p[7]!='1' && p[7]!='2') || (p[8] && p[8]!=' '))return 0;
+             cut=p[7]-'0';
+@@ -2934,8 +2941,17 @@
+                 count++;
+             }
+         }
+-        if (count!=1 || !rd1_size || !pi.local_map || dt_pa<phys_base || dt_pa-phys_base>win_size ||
+-            !p1_load_lab(pi.local_map,pi.lab_map,pi.lab_map_size,dt_pa,win_size-(dt_pa-phys_base),shadow)) {
++        if (count!=1 || !rd1_size || !pi.local_map || dt_pa<phys_base || dt_pa-phys_base>win_size) return 0;
++#ifndef P1_UEFI_STORE
++        if (inline_seed) {
++            const struct p1_map *m=pi.local_map;
++            if (!p1_inline_seed(pi.lab_map,pi.lab_map_size,dt_pa,win_size-(dt_pa-phys_base),
++                                m->end-m->start+1,shadow,cut)) {
++                print("P1 lab: refused inline seed\n");return 0;
++            }
++        } else
++#endif
++        if (!p1_load_lab(pi.local_map,pi.lab_map,pi.lab_map_size,dt_pa,win_size-(dt_pa-phys_base),shadow)) {
+             print("P1 lab: invalid volume or memory layout\n"); return 0;
+         }
+         lab_pa=dt_pa; dt_pa+=P1_LAB_BYTES;

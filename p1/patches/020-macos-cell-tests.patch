@@ -1,0 +1,27 @@
+diff --git a/components/cellular/test-ipa-qmi.c b/components/cellular/test-ipa-qmi.c
+index 889bbc7..1ab5729 100644
+--- a/components/cellular/test-ipa-qmi.c
++++ b/components/cellular/test-ipa-qmi.c
+@@ -5,7 +5,9 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <assert.h>
++#ifndef __unused
+ #define __unused __attribute__((unused))
++#endif
+ #define hakios_tl(...) ((void)0)
+ #define QRTR_DEL_SERVER 5
+ #define QRTR_NEW_SERVER 4
+diff --git a/components/cellular/tests/header-reader.c b/components/cellular/tests/header-reader.c
+index a76ef07..92316ad 100644
+--- a/components/cellular/tests/header-reader.c
++++ b/components/cellular/tests/header-reader.c
+@@ -85,7 +85,7 @@ static int valid(struct recovery_bundle_header h){
+ }
+ static void seal(struct recovery_bundle_header*h){memset(block_buffer,0,4096);memcpy(block_buffer,h,sizeof(*h));((struct recovery_bundle_header*)block_buffer)->header_crc=0;h->header_crc=ufs_crc32(block_buffer,4096);}
+ int main(){
+- struct recovery_bundle_header h={.magic="RAPHIOS1",.version=2,.header_bytes=4096,.total_bytes=RECOVERY_BUNDLE_BYTES,.payload_offset=4096,.payload_bytes=RECOVERY_PAYLOAD_BYTES,.resident_offset=RECOVERY_RESIDENT_OFFSET,.resident_bytes=RECOVERY_RESIDENT_BYTES,.payload_crc=123,.resident_crc=456,.flags=1};
++ struct recovery_bundle_header h={.magic={'R','A','P','H','I','O','S','1'},.version=2,.header_bytes=4096,.total_bytes=RECOVERY_BUNDLE_BYTES,.payload_offset=4096,.payload_bytes=RECOVERY_PAYLOAD_BYTES,.resident_offset=RECOVERY_RESIDENT_OFFSET,.resident_bytes=RECOVERY_RESIDENT_BYTES,.payload_crc=123,.resident_crc=456,.flags=1};
+  seal(&h);assert(valid(h));
+  h.payload_crc=11111;h.resident_crc=22222;seal(&h);assert(valid(h));
+  struct recovery_bundle_header good=h;

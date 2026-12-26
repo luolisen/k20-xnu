@@ -1,0 +1,72 @@
+--- a/tools/check-raphael-frame.py
++++ b/tools/check-raphael-frame.py
+@@ -11,6 +11,10 @@
+ ife=camera[camera.index('static bool\nife_config('):camera.index('/* The camera\'s blocks up',camera.index('static bool\nife_config('))]
+ pages=(root/'xnu/files/bsd/dev/hakios.raphael-pages.h').read_text()
+ frame=(root/'xnu/files/bsd/dev/hakios.raphael-frame.h').read_text()
++# The host can also be arm64. Never issue kernel DC IVAC from a user process.
++assert frame.count('#if defined(__aarch64__)')==1 and 'host control-flow harness' in frame
++frame=frame.replace('#if defined(__aarch64__)','#if 0 /* simulated cache operations */')
++rear=(root/'kernel/bsd/dev/hakios.raphael-rear-engine.h').read_text()
+ code=r'''
+ #include <stdint.h>
+ #include <stdbool.h>
+@@ -83,7 +87,8 @@
+         if(fault==7)cmem[0x168/4]++;
+     }
+ }
+-static size_t strlcpy(char *a,const char *b,size_t n){size_t z=strlen(b);if(n){size_t m=z<n-1?z:n-1;memcpy(a,b,m);a[m]=0;}return z;}
++#define strlcpy test_strlcpy
++static size_t test_strlcpy(char *a,const char *b,size_t n){size_t z=strlen(b);if(n){size_t m=z<n-1?z:n-1;memcpy(a,b,m);a[m]=0;}return z;}
+ static void give_up(const char *s){(void)s;broken=true;}
+ static bool blk_put(uintptr_t base,const char *name,uint32_t off,uint32_t v,bool check){
+     (void)name;wr(base+off,v);return !check||rd(base+off)==v;
+@@ -114,7 +119,7 @@
+ static bool raphael_smmu_begin(struct raphael_smmu *s,uint64_t pa){
+     assert(locked&&pa==0xa0000000);s->cb=0x20000000;s->ready=true;return fault!=2;
+ }
+-static bool raphael_smmu_owned(const struct raphael_smmu *s){return s->ready&&fault!=18;}
++static bool raphael_front_smmu_owned(const struct raphael_smmu *s,uint64_t root){assert(root==0xa0000000);return s->ready&&fault!=18;}
+ static bool raphael_smmu_end(struct raphael_smmu *s){
+     assert(locked&&!(imem[0x2208/4]&1)&&!(cmem[0x200/4]&0x80000000u));
+     if(fault==10)return false;s->ready=false;return true;
+@@ -137,7 +142,7 @@
+     p->width=w;p->height=h;p->stride=stride;p->frame_bytes=stride*h;
+     return true;
+ }
+-''' + config + ife + pages + frame + r'''
++''' + config + ife + pages + frame + rear + r'''
+ static void reset(void){
+     if(allocation)free((void *)allocation);allocation=0;
+     memset(cmem,0,sizeof(cmem));memset(imem,0,sizeof(imem));memset(gmem,0,sizeof(gmem));
+@@ -195,14 +200,14 @@
+     /* The persistent path yields the allocator mutex with its route live,
+      * reacquires before teardown, and retains memory on ownership loss. */
+     reset();assert(frames_alloc(4000,3000,5008,1));
+-    struct raphael_frame_engine e={0};
+-    assert(raphael_frame_engine_begin(&e,FRAME_ADDRESSES+4096,15024000)&&locked);
+-    assert(raphael_frame_engine_share(&e)&&!locked&&allocation);
+-    assert(raphael_frame_engine_end(&e,true));check_clean();
+-    reset();e=(struct raphael_frame_engine){0};
+-    assert(raphael_frame_engine_begin(&e,FRAME_ADDRESSES+4096,15024000));
+-    assert(raphael_frame_engine_share(&e));fault=18;unsigned prior=writes;
+-    assert(!raphael_frame_engine_end(&e,true)&&!locked&&allocation&&writes==prior);
++    struct raphael_rear_engine e={0};
++    assert(raphael_rear_engine_begin(&e,FRAME_ADDRESSES+4096,15024000)&&locked);
++    assert(raphael_rear_engine_share(&e)&&!locked&&allocation);
++    assert(raphael_rear_engine_end(&e,true));check_clean();
++    reset();e=(struct raphael_rear_engine){0};
++    assert(raphael_rear_engine_begin(&e,FRAME_ADDRESSES+4096,15024000));
++    assert(raphael_rear_engine_share(&e));fault=18;unsigned prior=writes;
++    assert(!raphael_rear_engine_end(&e,true)&&!locked&&allocation&&writes==prior);
+     reset();
+     puts("Actual frame orchestration + reused HackiOS RDI/IFE helpers: partial writes, stop/rollback retention, content rejection and export gating with simulated DMA PASS");
+ }
+@@ -210,6 +215,6 @@
+ with tempfile.TemporaryDirectory() as td:
+     src,exe=Path(td)/'frame.c',Path(td)/'frame'
+     src.write_text(code)
+-    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function',
++    subprocess.run(['cc','-O1','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function',
+                     '-Wno-misleading-indentation','-fsanitize=address,undefined',str(src),'-o',str(exe)],check=True)
+     subprocess.run([str(exe)],check=True)

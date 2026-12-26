@@ -1,0 +1,10 @@
+/redwood/bin/hello_dyn K20-P1-camera-front
+/redwood/bin/cam-files &
+/redwood/bin/rwtouch wait 45 swipe 0.5 0.995 0.50 0.35 290
+/redwood/bin/rwtouch wait 7
+/redwood/bin/camera_avtest
+/redwood/bin/guard-open open camera://
+/redwood/bin/rwtouch wait 84
+/redwood/bin/guard-open open prefs:root=DISPLAY
+/redwood/bin/rwtouch wait 10
+/redwood/bin/hello_dyn K20-P1-front-complete

@@ -1,0 +1,5 @@
+/redwood/bin/hello_dyn K20-P1-rear-camera
+/redwood/bin/camera-count &
+/redwood/bin/battery_test 3 10 &
+sleep 27
+/redwood/bin/camera_avtest

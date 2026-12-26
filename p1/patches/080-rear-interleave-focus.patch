@@ -1,0 +1,190 @@
+--- a/kernel/bsd/dev/hakios.raphael-rear-session.h
++++ b/kernel/bsd/dev/hakios.raphael-rear-session.h
+@@ -61,6 +61,68 @@
+     return true;
+ }
+ 
++/* Exactly one original DW9763 write/idle/readback step per poll.
++ * Never wait for a whole sweep before checking WM_DONE and SOF again.
++ * The old position stops being usable as soon as movement starts. The
++ * final position becomes usable two completed exposures after readback. */
++struct raphael_focus_motion {
++    uint32_t visible, origin, target;
++    unsigned steps;
++    uint64_t first_done, began, longest, effective;
++    bool moving;
++};
++
++static void
++raphael_focus_start(struct raphael_focus_motion *m, unsigned target, uint64_t done)
++{
++    if (m->moving || m->effective || target == m->visible ||
++        m->visible < 180 || m->visible > 579 || target < 180 || target > 579) return;
++    *m = (struct raphael_focus_motion){
++        .origin = m->visible, .target = target, .visible = HAKIOS_CAMERA_NO_FOCUS,
++        .first_done = done, .began = ios_ms(), .moving = true
++    };
++}
++
++static uint32_t
++raphael_focus_exposure(struct raphael_focus_motion *m, uint64_t completed)
++{
++    if (m->effective && completed >= m->effective) {
++        m->visible = m->target;
++        m->effective = 0;
++    }
++    return m->visible;
++}
++
++/* One session worker owns the bus. Called only outside preview_lock, and
++ * only after testing stop and consuming any outstanding frame status. */
++static void
++raphael_focus_poll(struct raphael_focus_motion *m, struct raphael_i2c_bus *bus, uint64_t completed)
++{
++    if (!m->moving) return;
++    struct raphael_actuator_state *lens = &raphael_session_hw.actuator;
++    uint64_t before = ios_ms();
++    bool ok = lens->active && m->steps < 20 && raphael_actuator_step(lens, bus, m->target);
++    uint64_t after = ios_ms();
++    m->steps++;
++    if (after - before > m->longest) m->longest = after - before;
++    if (ok && lens->dac != m->target) return;
++    m->moving = false;
++    if (ok) {
++        m->effective = completed + 2;
++    } else {
++        lens->active = false;
++        lck_mtx_lock(&raphael_preview_lock);
++        raphael_session_focus_ready = raphael_session_focus_pending = false;
++        lck_mtx_unlock(&raphael_preview_lock);
++    }
++    if (m->steps > 2 || !ok)
++        say("raphael-af: ramp session=%llu from=%u to=%u steps=%u begin=%llu end=%llu ms=%llu longest=%llu ok=%u\n",
++            raphael_session_number, m->origin, m->target, m->steps,
++            m->first_done, completed, after - m->began, m->longest, ok);
++    say("raphael-af: session=%llu move target=%u actual=%u success=%u effective-frame=%llu\n",
++        raphael_session_number, m->target, lens->dac, ok, m->effective);
++}
++
+ static bool
+ raphael_session_run(struct raphael_i2c_bus *bus, __unused void *opaque)
+ {
+@@ -68,8 +130,8 @@
+     struct raphael_rear_engine *engine = &raphael_session_hw.engine;
+     engine->stopped=engine->paths_clean=engine->mmu_clean=engine->bridge_clean=true;
+     uint32_t lines, gain, length, next_lines, next_gain, next_length;
+-    uint64_t apply_from = 0, focus_from = 0, began = ios_ms(), last_frame = began;
+-    uint32_t focus = HAKIOS_CAMERA_NO_FOCUS, next_focus = focus;
++    uint64_t apply_from = 0, began = ios_ms(), last_frame = began;
++    struct raphael_focus_motion motion = { .visible = HAKIOS_CAMERA_NO_FOCUS };
+     lck_mtx_lock(&raphael_preview_lock);
+     lines = raphael_preview_lines; gain = raphael_preview_gain; length = raphael_preview_frame;
+     next_lines = lines; next_gain = gain; next_length = length;
+@@ -96,7 +158,7 @@
+     lck_mtx_lock(&raphael_preview_lock);
+     raphael_session_streaming = ok;
+     raphael_session_focus_ready = ok && raphael_actuator_mode == 3 && raphael_session_hw.actuator.active;
+-    if (raphael_session_focus_ready) focus = raphael_session_hw.actuator.dac;
++    if (raphael_session_focus_ready) motion.visible = raphael_session_hw.actuator.dac;
+     lck_mtx_unlock(&raphael_preview_lock);
+     wakeup(&raphael_session_queue);
+     say("raphael-camera: session=%llu start=%u, persistent sensor/PHY, three reserved slots; setup=%llu ms\n",
+@@ -106,6 +168,7 @@
+         wait_ms(1);
+         uint64_t now = ios_ms();
+         lck_mtx_lock(&raphael_preview_lock);
++        uint64_t done = raphael_session_queue.completed;
+         bool end = raphael_session_exit || rear_stop_requested || raphael_selected_sensor != 1 || !ios_open || broken ||
+             now - raphael_session_last_read > 3000 ||
+             (raphael_preview_cutoff_ms && now >= raphael_preview_cutoff_ms);
+@@ -116,6 +179,7 @@
+             rd(csid + CSID_CSI2_RX_CRC) != crc) { ok = false; break; }
+         if (!(top & RDI0_SOF) && !(bus_irq & WM0_DONE)) {
+             if (now - last_frame > FRAME_TIMEOUT_MS) ok = false;
++            else if (motion.moving) raphael_focus_poll(&motion, bus, done);
+             continue;
+         }
+         /* Publish only complete frames with the expected real CSI packet length. */
+@@ -133,10 +197,8 @@
+             if (apply_from && raphael_session_queue.completed + 1 >= apply_from) {
+                 lines = next_lines; gain = next_gain; length = next_length; apply_from = 0;
+             }
+-            if (focus_from && raphael_session_queue.completed + 1 >= focus_from) {
+-                focus = next_focus; focus_from = 0;
+-            }
+-            raphael_session_slot_focus[raphael_session_queue.writing] = focus;
++            raphael_session_slot_focus[raphael_session_queue.writing] =
++                raphael_focus_exposure(&motion, raphael_session_queue.completed + 1);
+             (void)raphael_queue_done(&raphael_session_queue, mach_absolute_time(),
+                 lines, gain, length, raphael_frame_warmup);
+         }
+@@ -156,7 +218,7 @@
+             next_length = raphael_preview_frame; raphael_session_pending = false;
+         }
+         bool focus_update = ok && (bus_irq & WM0_DONE) && raphael_session_focus_ready &&
+-            raphael_session_focus_pending && !focus_from;
++            raphael_session_focus_pending && !motion.moving && !motion.effective;
+         uint32_t focus_target = raphael_session_focus_target;
+         if (focus_update) raphael_session_focus_pending = false;
+         uint64_t count = raphael_session_queue.completed;
+@@ -166,20 +228,8 @@
+             ok = raphael_session_controls(sensor, bus, next_lines, next_gain, next_length);
+             if (ok) apply_from = count + 2;
+         }
+-        if (ok && focus_update && focus_target != focus) {
+-            bool moved = raphael_actuator_move(&raphael_session_hw.actuator, bus, focus_target);
+-            if (moved) {
+-                next_focus = raphael_session_hw.actuator.dac; focus_from = count + 2;
+-            } else {
+-                raphael_session_hw.actuator.active = false;
+-                focus = HAKIOS_CAMERA_NO_FOCUS; focus_from = 0;
+-                lck_mtx_lock(&raphael_preview_lock);
+-                raphael_session_focus_ready = raphael_session_focus_pending = false;
+-                lck_mtx_unlock(&raphael_preview_lock);
+-            }
+-            say("raphael-af: session=%llu move target=%u actual=%u success=%u effective-frame=%llu\n",
+-                raphael_session_number, focus_target, raphael_session_hw.actuator.dac, moved, focus_from);
+-        }
++        if (ok && focus_update) raphael_focus_start(&motion, focus_target, count);
++        if (ok && motion.moving) raphael_focus_poll(&motion, bus, count);
+         if ((bus_irq & WM0_DONE) && count % 300 == 0)
+             say("raphael-camera: session=%llu completed=%llu delivered=%llu elapsed=%llu ms gain=%u lines=%u frame-lines=%u\n",
+                 raphael_session_number, count, raphael_session_delivered, now - began, gain, lines, length);
+--- a/kernel/bsd/dev/hakios.raphael-session-actuator.h
++++ b/kernel/bsd/dev/hakios.raphael-session-actuator.h
+@@ -77,18 +77,27 @@
+ }
+ 
+ static bool
++raphael_actuator_step(struct raphael_actuator_state *s, struct raphael_i2c_bus *bus, unsigned target)
++{
++    if (!s->initialized || target > 579) return false;
++    if (s->dac == target) return true;
++    unsigned next = s->dac < target ? s->dac + MIN(32u, target - s->dac) :
++        s->dac - MIN(32u, s->dac - target);
++    if (!raphael_actuator_idle(bus) || !raphael_actuator_write(bus, 3, (uint16_t)next)) return false;
++    spin_us(1000);
++    uint8_t readback[2] = {0};
++    if (!raphael_actuator_idle(bus) || !raphael_actuator_read(bus, 3, readback, 2) ||
++        (((unsigned)readback[0] << 8) | readback[1]) != next) return false;
++    s->dac = next;
++    return true;
++}
++
++static bool
+ raphael_actuator_move(struct raphael_actuator_state *s, struct raphael_i2c_bus *bus, unsigned target)
+ {
+     if (!s->initialized || target > 579) return false;
+     for (unsigned n = 0; n < 20 && s->dac != target; n++) {
+-        unsigned next = s->dac < target ? s->dac + MIN(32u, target - s->dac) :
+-            s->dac - MIN(32u, s->dac - target);
+-        if (!raphael_actuator_idle(bus) || !raphael_actuator_write(bus, 3, (uint16_t)next)) return false;
+-        spin_us(1000);
+-        uint8_t readback[2] = {0};
+-        if (!raphael_actuator_idle(bus) || !raphael_actuator_read(bus, 3, readback, 2) ||
+-            (((unsigned)readback[0] << 8) | readback[1]) != next) return false;
+-        s->dac = next;
++        if (!raphael_actuator_step(s, bus, target)) return false;
+     }
+     return s->dac == target;
+ }

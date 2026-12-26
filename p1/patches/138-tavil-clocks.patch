@@ -1,0 +1,20 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -3308,7 +3308,7 @@
+ 	if (step == STEPS && dsp_started) {
+ 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+ 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
+-		if (p1_slim_mode == 7 && hakios_is_raphael()) {
++		if ((p1_slim_mode == 7 || p1_slim_mode == 8) && hakios_is_raphael()) {
+ 			unsigned polls=0;
+ 			bool idle=hakios_raphael_tavil_window(&polls);
+ 			tell("P1share: window=%u polls=%u\n",(unsigned)idle,polls);
+@@ -3345,7 +3345,7 @@
+ 	if (hakios_is_raphael()) {
+ 		aoss.size=0x1000;
+ 		uint32_t level = 0;
+-		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 7)
++		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 8)
+ 			p1_slim_mode = level;
+ 	}
+ 	if (last_step == 0) {

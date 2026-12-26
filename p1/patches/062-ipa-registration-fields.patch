@@ -1,0 +1,52 @@
+--- a/components/cellular/test-ipa-qmi.c
++++ b/components/cellular/test-ipa-qmi.c
+@@ -118,7 +118,23 @@
+   host(0x24);assert(last_packet[3]==0x24 && !last_packet[10]);
+   ripa_qmi_stop();assert(!ripa_qmi.ul_cached && !ripa_qmi.config_accepted);
+ }
++static void test_optional_registration(void) {
++  uint8_t p[]={0,3,0,0x20,0,8,0,0x10,1,0,1,0x11,1,0,0};
++  for(unsigned tag=0x11;tag<=0x12;tag++) {
++    p[11]=tag;
++    for(unsigned byte=0;byte<256;byte++) {
++      reset();p[14]=byte;ripa_host_receive(NULL,0,300,p,sizeof p);
++      assert(ripa_qmi.registered && ripa_qmi.peer_port==300 && !ripa_qmi.complete_sent && !starts);
++    }
++    reset();p[10]=2;ripa_host_receive(NULL,0,300,p,sizeof p);assert(!ripa_qmi.registered && !sends);
++    p[10]=0;ripa_host_receive(NULL,0,300,p,sizeof p);assert(!ripa_qmi.registered && !starts);
++    p[10]=1;p[12]=0;p[5]=7;reset();ripa_host_receive(NULL,0,300,p,sizeof p-1);assert(!ripa_qmi.registered && !sends);
++    p[12]=1;p[5]=8;
++  }
++  p[11]=0x10;reset();ripa_host_receive(NULL,0,300,p,sizeof p);assert(!ripa_qmi.registered && !sends);
++}
+ int main(void) {
++  test_optional_registration();
+   test_native_requests();
+   fresh(0);mode=5;assert(ripa_qmi_start() && !opens && !ripa_qmi.started);
+   fresh(0);lookup_fault=1;assert(!ripa_qmi_start() && !ripa_qmi.started && closes==2 && !locked);
+--- a/kernel/bsd/dev/hakios.raphael-ipa-qmi.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-qmi.h
+@@ -131,16 +131,20 @@
+     size_t n=0;
+     hakios_tl("p1qmi: request msg=%u bytes=%u\n",message,(unsigned)length);
+     if(message==0x20) {
+-        /* All three register fields are optional u8 flags in MiCode.
+-         * cache only the port whose registration was acknowledged. */
++        /* MiCode decodes all three as u8. Only 0x10 selects our master
++         * notification. The modem can send a non-boolean quota byte in
++         * 0x11 (trial 65). Consume the optional byte without providing
++         * quota or MHI notifications, which are separate interfaces. */
+         bool interest=true,explicit_request=false;
+         for(size_t at=7;at<length;) {
+             uint8_t tag=p[at];size_t size=raphael_ipa_u16(p+at+1);
+-            if(tag<0x10 || (tag<=0x12 && (size!=1 || p[at+3]>1))){
++            if(tag<0x10 || (tag<=0x12 && size!=1) || (tag==0x10 && p[at+3]>1)){
+                 hakios_tl("p1qmi: invalid registration tag=%u length=%u\n",tag,(unsigned)size);
+                 return;
+             }
+             if(tag==0x10){explicit_request=true;interest=p[at+3]==1;}
++            if(tag==0x11 || tag==0x12)
++                hakios_tl("p1qmi: optional registration tag=%u bytes=1 boolean=%u ignored=1\n",tag,p[at+3]<=1);
+             at+=3+size;
+         }
+         if(ripa_qmi.registered && port!=ripa_qmi.peer_port)return;

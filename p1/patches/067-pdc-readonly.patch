@@ -1,0 +1,74 @@
+--- a/kernel/bsd/dev/hakios.raphael-sim.h
++++ b/kernel/bsd/dev/hakios.raphael-sim.h
+@@ -156,6 +156,7 @@
+     const struct raphael_sim_app *a=&raphael_cards.card[card].app[app];
+     return a->state==7 && (a->type==1 || a->type==2)?a->type:0;
+ }
++#include "p1-pdc.inc"
+ static int
+ raphael_sim_request(struct raphael_sim_client *q,uint16_t msg,const uint8_t *body,size_t n)
+ {
+@@ -401,6 +402,7 @@
+     if(p1_rf.test)printf("p1rf: end test=%u phase=%u checked=%u ack=%u confirmed=%u stable=%u restored=%u reads=%u reason=%u\n",
+         p1_rf.test,p1_rf.phase,p1_rf.checked,p1_rf.acknowledged,p1_rf.confirmed,p1_rf.registered,
+         p1_rf.phase==P1_LOW,p1_rf.returned,p1_rf.reason);
++	p1_pd_close();
+ 	if(raphael_uim.local) qrtr_close(raphael_uim.local);
+ 	if(raphael_dms.local) qrtr_close(raphael_dms.local);
+ 	if(raphael_operator.local)qrtr_close(raphael_operator.local);
+@@ -466,6 +468,7 @@
+             printf("p1rf: single QRTR owner test=%u WDS=0 NV=RAM\n",p1_rf.test);
+             printf("p1rf: health paired=1 stale_ms=6500 crash_bit=1 first=%u\n",p1_rf.first_service);
+             p1_rf_fault_snapshot(0);
++            if(p1_rf.test==1){p1_rail_sample(1);p1_pd_open();}
+         }
+         else printf("raphael-sim: persistent UIM/DMS/NAS client on existing MPSS; RF/data off; NV remains RAM-only\n");
+ 	}
+@@ -478,6 +481,7 @@
+         if(now>=p1_rf_fault_time && now-p1_rf_fault_time>=delay[p1_rf_fault_reads])
+             p1_rf_fault_snapshot(2+p1_rf_fault_reads++);
+     }
++    if(p1_rf.test==1)p1_pd_tick(now);
+     bool changed=raphael_nas.answers!=raphael_nas_answers;
+     if(changed || now>=raphael_sim_poll) {
+         raphael_nas_answers=raphael_nas.answers;
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1277,6 +1277,25 @@
+ }
+ 
+ /* Native pil_modem proxy votes: CX/MSS TURBO and the crystal oscillator. */
++/* Read APSS VRM vote fields, not physical rail measurements. Both resources
++ * are shared with display and UFS on the captured Raphael DT. No writes. */
++static void p1_rail_sample(unsigned stage)
++{
++    static const char *const names[]={"ldoa5","ldoc3"};
++    for(unsigned i=0;i<2;i++){
++        uint32_t value[3]={0},raw=0;
++        lck_mtx_lock(&rpmh_lock);
++        const struct cmd_db_entry *entry=rpmh_resource(names[i],0);
++        bool ok=entry && ((entry->address>>16)&0xf)==4 && !(entry->address&0xff) && rsc.base;
++        for(unsigned field=0;ok && field<3;field++)
++            ok=raphael_rpmh_read_locked(entry->address+4*field,&raw) &&
++               raphael_rpmh_decode_vrm(raw,field,value+field);
++        lck_mtx_unlock(&rpmh_lock);
++        printf("p1pdc: vrm stage=%u rail=%u valid=%u mv=%u enable=%u mode=%u\n",
++               stage,i,ok,value[0],value[1],value[2]);
++    }
++}
++
+ static bool audio_proxy_active;
+ static bool mpss_proxy_held, mpss_proxy_release_tried;
+ 
+@@ -2555,7 +2574,10 @@
+ 		put(&ipcc, "listened for", IPCC_ENABLE, IPCC_WPSS << 16 | IPCC_SMP2P);
+ 	}
+ 	bzero(&doorbell, sizeof(doorbell));
+-	if (hakios_is_raphael() && !mpss_proxy()) return false;
++	if (hakios_is_raphael() && hakios_wifi_option("p1_rf")==1 &&
++        hakios_wifi_option("p1_rmtfs")==1 && hakios_wifi_option("p1_wan")==1 &&
++        hakios_wifi_option("ufs")==2 && !hakios_wifi_option("ufs_write")) p1_rail_sample(0);
++    if (hakios_is_raphael() && !mpss_proxy()) return false;
+ 	lck_mtx_lock(&dsp_lock);
+ 	if (!dsp_load_state(true)) {
+ 		lck_mtx_unlock(&dsp_lock);

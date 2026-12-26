@@ -1,0 +1,18 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4253,6 +4253,7 @@
+ #include "p1-wave.inc"
+ #include "p1-field.inc"
+ #include "p1-loopback.inc"
++#include "p1-oem-pwm.inc"
+ #include "p1-hall-watch.inc"
+ #include "hakios.raphael-front-capture-clocks.h"
+ #include "hakios.raphael-front-phy.h"
+@@ -4279,6 +4280,7 @@
+ 				else if (hall == 7) { (void)p1_wave_test(); return; }
+ 				else if (hall == 8) { (void)p1_field_track(); return; }
+ 				else if (hall == 9) { (void)p1_loopback(); return; }
++				else if (hall == 11) { p1_oem_bench(); return; }
+ 				else if (hall == 10) {
+ 					/* One explicitly selected, RAM-only commissioning attempt.
+ 					 * Camera and codec may run only with gates and pads restored. */

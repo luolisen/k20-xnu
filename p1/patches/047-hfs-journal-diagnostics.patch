@@ -1,0 +1,47 @@
+--- a/kernel/bsd/hfs/hfs_journal.c
++++ b/kernel/bsd/hfs/hfs_journal.c
+@@ -1158,6 +1158,9 @@
+ 	return blk_index;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++extern void hakios_tl(const char *, ...) __printflike(1,2);
++#endif
+ static int
+ replay_journal(journal *jnl)
+ {
+@@ -1185,7 +1188,12 @@
+ 		return 0;
+ 	}
+ 
+-	orig_jnl_start = jnl->jhdr->start;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    uint64_t p1_bytes=0;
++    unsigned p1_entries=0;
++    hakios_tl("p1hfs: replay begin from=%lld to=%lld\n",jnl->jhdr->start,jnl->jhdr->end);
++#endif
++    orig_jnl_start = jnl->jhdr->start;
+ 
+ 	// allocate memory for the header_block.  we'll read each blhdr into this
+ 	// When replaying a journal, the in-memory representation is the same as on disk representation, so no need to use
+@@ -1492,6 +1500,9 @@
+ 			if (update_fs_block(jnl, block_ptr, number, size) != 0) {
+ 				goto bad_replay;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++            p1_entries++;p1_bytes+=size;
++#endif
+ 		}
+ 	}
+     
+@@ -1502,6 +1513,10 @@
+ 	}
+ 
+ 	printf("jnl: %s: journal replay done.\n", jnl->jdev_name);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    hakios_tl("p1hfs: replay done entries=%u bytes=%llu retries=%d empty=%u\n",
++        p1_entries,p1_bytes,replay_retry_count,jnl->jhdr->start==jnl->jhdr->end);
++#endif
+     
+ 	// free block_ptr
+ 	if (block_ptr) {

@@ -1,0 +1,11 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -5350,7 +5350,7 @@
+ }
+ static void p1_loc_stop(void)
+ {
+-    if (!link_runs || current_thread()==link_thread_is || hakios_wifi_option("p1_gnss")!=1) return;
++    if (!link_runs || current_thread()==link_thread_is || !hakios_wifi_option("p1_gnss")) return;
+     for (unsigned i=0;i<500 && link_runs;i++) {
+         lck_mtx_lock(&qrtr_calling);
+         p1_loc.closing=true;

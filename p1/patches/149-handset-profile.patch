@@ -1,0 +1,12 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -6202,6 +6202,9 @@
+ 	uint64_t size = 0;
+ 	thread_t thread;
+ 
++	uint32_t av = 0;
++	if (hakios_is_raphael() && PE_parse_boot_argn("p1_av", &av, sizeof(av)) && av == 2)
++		hakios_tl("P1media: rear and handset profile=%u\n", (unsigned)p1_av_profile());
+ 	/* Release: retain startup details for a real failure, suppress routine tracing. */
+ 	quiet = true;
+ 	PE_parse_boot_argn("wifi_step", &last_step, sizeof(last_step));

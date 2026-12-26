@@ -1,0 +1,178 @@
+--- a/kernel/bsd/dev/hakios.nas.c
++++ b/kernel/bsd/dev/hakios.nas.c
+@@ -22,8 +22,8 @@
+ 	return 4;
+ }
+ 
+-int
+-hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t length)
++static int
++nas_apply_status(struct hakios_nas_state *state, const void *frame, size_t length, struct hakios_nas_client *client)
+ {
+ 	const uint8_t *data = frame;
+ 	struct hakios_nas_state next;
+@@ -32,6 +32,8 @@
+ 	bool serving = false, signal = false, success = false, result_seen = false;
+ 	int16_t level = 0;
+ 	uint8_t radio = 0;
++	const uint8_t *service = NULL;
++	uint8_t seen[32]={0};
+ 
+ 	if (state == NULL || data == NULL || length < 7) return -1;
+ 	if (data[0] != 2 && data[0] != 4) return 0;
+@@ -41,12 +43,20 @@
+ 	payload_size = le16(data + 5);
+ 	if ((size_t)payload_size != length - 7) return -1;
+ 	next = *state;
++	if (message==0x24) {
++		/* A serving-system record is a snapshot. A missing PLMN must
++		 * not inherit a different operator from an earlier attachment. */
++		next.mcc=next.mnc=0;
++		memset(next.operator_name,0,sizeof(next.operator_name));
++	}
+ 	for (at = 7; at < length;) {
+ 		uint8_t type;
+ 		uint16_t size;
+ 		const uint8_t *value;
+ 		if (length - at < 3) return -1;
+ 		type = data[at];
++		if (seen[type>>3] & (1u<<(type&7))) return -1;
++		seen[type>>3]|=(uint8_t)(1u<<(type&7));
+ 		size = le16(data + at + 1);
+ 		at += 3;
+ 		if (size > length - at) return -1;
+@@ -55,11 +65,12 @@
+ 		if (type == 2 && data[0] == 2) {
+ 			if (size != 4) return -1;
+ 			result_seen = true;
+-			success = le16(value) == 0;
++			success = le16(value) == 0 && le16(value+2) == 0;
+ 		} else if (message == 0x24 && type == 1) {
+ 			static unsigned shown;
+ 
+-			if (size < 5 || size < (size_t)5 + value[4]) return -1;
++			if (size < 5 || size != (size_t)5 + value[4] || value[0]>4) return -1;
++			service=value;
+ 			if (shown++ < 4) {
+ 				printf("nas: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
+ 				    "CS %u, PS %u, network %u, %u radios%s%u\n", value[0], value[1], value[2], value[3], value[4],
+@@ -75,8 +86,12 @@
+ 			next.registered = value[0] == 1;
+ 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
+ 			serving = true;
+-		} else if (message == 0x24 && type == 0x10 && size >= 5 && size >= (size_t)5 + value[4]) {
+-			/* the current PLMN: MCC, MNC (16 bits each), the description's length and bytes */
++		} else if (message == 0x24 && type == 0x10) {
++			if (size!=1) return -1; /* roaming indicator, not a network name */
++		} else if (message == 0x24 && type == 0x12) {
++			if (size<5 || size!=(size_t)5+value[4]) return -1;
++			if (!le16(value) || le16(value)>999 || le16(value+2)>999)continue;
++			/* current PLMN: MCC/MNC, description length and bytes */
+ 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1;
+ 
+ 			next.mcc = le16(value);
+@@ -94,13 +109,28 @@
+ 		}
+ 	}
+ 	if (data[0] == 2 && (!result_seen || !success)) return 0;
+-	if (signal && level >= -150 && level <= -30) {
++	if (message==0x24) {
++		if (!service)return -1;
++		if (!next.registered) {
++			next.mcc=next.mnc=0;
++			memset(next.operator_name,0,sizeof(next.operator_name));
++		}
++		if (client) {
++			client->registration=service[0];client->cs_attach=service[1];client->ps_attach=service[2];
++			client->serving_radio=service[4]?service[5]:0;
++			if (data[0]==2)client->serving_answers++;
++		}
++	}
++	if (signal && (level < -150 || level > -30))signal=false;
++	if (signal) {
++		if (client && data[0]==2)client->signal_answers++;
+ 		next.has_signal = true;
+ 		next.dbm = level;
+ 		next.radio_interface = radio;
+ 		next.bars = next.registered ? bars_for(level) : 0;
+ 	}
+ 	if (!serving && !signal) return 0;
++	if (client)client->answers++;
+ 	if (next.registered == state->registered && next.has_signal == state->has_signal && next.mcc == state->mcc && next.mnc == state->mnc &&
+ 	    strcmp(next.operator_name, state->operator_name) == 0 &&
+ 	    next.radio_interface == state->radio_interface && next.dbm == state->dbm && next.bars == state->bars) return 0;
+@@ -108,14 +138,28 @@
+ 	return 1;
+ }
+ 
++int
++hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t length)
++{
++	return nas_apply_status(state,frame,length,NULL);
++}
++
+ static void
+ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+ {
+ 	struct hakios_nas_client *client = context;
+ 
+ 	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
+-	client->answers++;
+-	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
++	const uint8_t *p=data;
++	if (!p || length<7 || le16(p+5)!=length-7)return;
++	if (p[0]==2) {
++		uint16_t msg=le16(p+3),txn=le16(p+1);
++		if (msg!=0x24 && msg!=0x4f)return;
++		unsigned i=msg==0x24?0:1;
++		if (!txn || client->pending[i]!=txn)return;
++		client->pending[i]=0;
++	} else if (p[0]!=4)return;
++	if (nas_apply_status(&client->state, data, length,client) == 1 && client->changed != NULL)
+ 		client->changed(client->context, &client->state);
+ }
+ 
+@@ -134,6 +178,9 @@
+ 		if (client->port != NULL) (void)hakios_nas_client_poll(client);
+ 	} else if (!arrived && client->connected && node == client->peer_node && port == client->peer_port) {
+ 		client->connected = false;
++		client->pending[0]=client->pending[1]=0;
++		client->answers=client->serving_answers=client->signal_answers=0;
++		client->registration=client->cs_attach=client->ps_attach=client->serving_radio=0;
+ 		client->state = (struct hakios_nas_state){0};
+ 		if (client->changed != NULL) client->changed(client->context, &client->state);
+ 	}
+@@ -174,8 +221,9 @@
+ 		request[2] = (uint8_t)(client->transaction >> 8);
+ 		request[3] = (uint8_t)messages[i];
+ 		request[4] = (uint8_t)(messages[i] >> 8);
++		client->pending[i]=client->transaction;
+ 		error = client->transport->send(client->port, client->peer_node, client->peer_port, request, sizeof(request));
+-		if (error != 0) return error;
++		if (error != 0) {client->pending[i]=0;return error;}
+ 	}
+ 	return 0;
+ }
+--- a/kernel/bsd/sys/hakios.nas.h
++++ b/kernel/bsd/sys/hakios.nas.h
+@@ -12,7 +12,7 @@
+ 	uint8_t radio_interface; /* QMI NAS: 4 GSM, 5 UMTS, 8 LTE, 12 NR */
+ 	int16_t dbm;            /* LTE/NR RSRP; GSM/UMTS RSSI */
+ 	uint8_t bars;           /* 0 until registration and a valid signal reading */
+-	uint16_t mcc, mnc;      /* the current PLMN (serving system TLV 0x10); 0: none told */
++	uint16_t mcc, mnc;      /* the current PLMN (serving system TLV 0x12); 0: none told */
+ 	char operator_name[32]; /* its description, as the network gives it; "" when none */
+ };
+ 
+@@ -32,7 +32,10 @@
+ 	void *context;
+ 	uint32_t peer_node, peer_port;
+ 	uint16_t transaction;
+-	uint32_t answers;       /* NAS frames received, changed or not */
++	uint32_t answers;       /* valid status answers and indications */
++	uint16_t pending[2];     /* exact transactions for 0x24 and 0x4f */
++	uint32_t serving_answers, signal_answers;
++	uint8_t registration,cs_attach,ps_attach,serving_radio;
+ 	bool connected;
+ };
+ 

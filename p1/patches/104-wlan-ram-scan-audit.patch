@@ -1,0 +1,166 @@
+--- a/kernel/bsd/dev/hakios.net.c
++++ b/kernel/bsd/dev/hakios.net.c
+@@ -60,6 +60,7 @@
+ static uint32_t p1_wifi_detail;
+ extern uint8_t *p1_ram_wlan_box(void);
+ static uint8_t *p1_join_slot;
++extern int p1_ram_sta_join(const struct hakios_sta_join *);
+ 
+ /* Run only on the original en0 worker. Never override an associated
+  * interface or retain a standing profile for a later power cycle. */
+@@ -79,7 +80,7 @@
+ 		memcpy(what.passphrase, box + 3 + name, pass);
+ 	}
+ 	p1_join_clear(box + 1, P1_JOIN_BYTES - 1);
+-	int rc = !valid ? EINVAL : up ? EISCONN : hakios_sta_ask_join(&what);
++	int rc = !valid ? EINVAL : up ? EISCONN : p1_ram_sta_join(&what);
+ 	p1_join_clear(&what, sizeof(what));
+ 	__atomic_store_n(box, P1_JOIN_READY, __ATOMIC_RELEASE);
+ 	hakios_tl("P1join: requested rc=%d\n", rc);
+--- a/kernel/bsd/dev/hakios.sta.c
++++ b/kernel/bsd/dev/hakios.sta.c
+@@ -26,6 +26,7 @@
+ #include <sys/errno.h>
+ #include <sys/hakios.input.h>
+ #include <sys/hakios.sta.h>
++#include "p1-rsn-audit.h"
+ #include <sys/systm.h>
+ 
+ extern void thread_set_thread_name(thread_t thread, const char *name);
+@@ -46,6 +47,8 @@
+ static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave, asked_recover;
+ static struct hakios_sta_scan asked_scan_what;
+ static struct hakios_sta_join asked_join_what;
++static bool asked_rsn_audit;
++int p1_ram_sta_join(const struct hakios_sta_join *);
+ static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
+ static struct hakios_sta_join fallback;        /* ... as it was before a join that has not come through yet */
+ 
+@@ -75,6 +78,7 @@
+ 	for (;;) {
+ 		const struct hakios_sta_ops *ops;
+ 		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false, recover = false;
++		bool audit = false;
+ 		int error = 0;
+ 
+ 		lck_mtx_lock(&sta_lock);
+@@ -95,6 +99,8 @@
+ 			asked_leave = false;
+ 		} else if (asked_join) {
+ 			do_join = true;
++			audit = asked_rsn_audit;
++			asked_rsn_audit = false;
+ 			join = asked_join_what;
+ 			bzero(&asked_join_what, sizeof(asked_join_what));
+ 			asked_join = false;
+@@ -128,6 +134,7 @@
+ 			lck_mtx_lock(&sta_lock);
+ 			if (error == 0 && power_on && sta_on && standing.ssid_length != 0 && !asked_join && !asked_power && !asked_leave) {
+ 				asked_join_what = standing;
++				asked_rsn_audit = false;
+ 				asked_join = true;
+ 			}
+ 			lck_mtx_unlock(&sta_lock);
+@@ -138,6 +145,7 @@
+ 			lck_mtx_lock(&sta_lock);
+ 			if (!error && sta_on && standing.ssid_length && !asked_join && !asked_leave && !asked_power) {
+ 				asked_join_what = standing;
++				asked_rsn_audit = false;
+ 				asked_join = true;
+ 			}
+ 			lck_mtx_unlock(&sta_lock);
+@@ -146,6 +154,20 @@
+ 			hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+ 		} else if (do_join) {
+ 			error = ops->join(&join);
++			/* A directed join may have performed its own scan. Read the
++			 * post-attempt cache on its sole owner thread, without scanning
++			 * again or exposing the request to normal station readers. */
++			if (audit && (error == 0 || error == ENOTSUP || error == ETIMEDOUT)) {
++				struct p1_rsn_match m = { .request = &join };
++				ops->heard(p1_rsn_heard, &m);
++				if (m.valid && m.matches == 1) {
++					hakios_tl("P1suite: matches=1 mhz=%u group=%u pair=%u/%u akm=%u/%u caps=%u\n",
++					    m.frequency, m.summary.group, m.summary.pair_mask, m.summary.pairs,
++					    m.summary.akm_mask, m.summary.akms, m.summary.caps);
++				} else {
++					hakios_tl("P1suite: matches=%u unavailable=1\n", m.matches);
++				}
++			}
+ 			bzero(&join, sizeof(join));
+ 			/* A late completion cannot undo a switch-off or a firmware restart. */
+ 			lck_mtx_lock(&sta_lock);
+@@ -160,6 +182,7 @@
+ 			lck_mtx_lock(&sta_lock);
+ 			if (error != 0 && fallback.ssid_length != 0 && !asked_join && !asked_leave && !asked_power) {
+ 				standing = asked_join_what = fallback;
++				asked_rsn_audit = false;
+ 				asked_join = true;
+ 			}
+ 			bzero(&fallback, sizeof(fallback));
+@@ -195,7 +218,7 @@
+ 	if (ops == NULL) {
+ 		lck_mtx_lock(&sta_lock);
+ 		sta_ops = NULL;
+-		asked_power = asked_scan = asked_join = asked_leave = asked_recover = false;
++		asked_rsn_audit = asked_power = asked_scan = asked_join = asked_leave = asked_recover = false;
+ 		while (sta_calls || sta_reads != 0) {
+ 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
+ 		}
+@@ -284,7 +307,7 @@
+ 	asked_power = true;
+ 	asked_power_on = on;
+ 	if (!on) {
+-		asked_scan = asked_join = asked_leave = false;
++		asked_rsn_audit = asked_scan = asked_join = asked_leave = false;
+ 	}
+ 	lck_mtx_unlock(&sta_lock);
+ 	thread_wakeup((event_t)&sta_ops);
+@@ -319,8 +342,8 @@
+ 	return error;
+ }
+ 
+-int
+-hakios_sta_ask_join(const struct hakios_sta_join *what)
++static int
++p1_queue_sta_join(const struct hakios_sta_join *what, bool audit)
+ {
+ 	lck_mtx_lock(&sta_lock);
+ 	if (sta_ops == NULL || !sta_on) {
+@@ -332,6 +355,7 @@
+ 	}
+ 	bzero(&standing, sizeof(standing));     /* (whoever asks for a network now has the say) */
+ 	asked_join_what = *what;
++	asked_rsn_audit = audit;
+ 	asked_join = true;
+ 	asked_leave = false;
+ 	lck_mtx_unlock(&sta_lock);
+@@ -340,6 +364,19 @@
+ }
+ 
+ int
++hakios_sta_ask_join(const struct hakios_sta_join *what)
++{
++	return p1_queue_sta_join(what, false);
++}
++
++/* Only the non-persistent USB mailbox in hakios.net.c calls this. */
++int
++p1_ram_sta_join(const struct hakios_sta_join *what)
++{
++	return p1_queue_sta_join(what, true);
++}
++
++int
+ hakios_sta_ask_leave(void)
+ {
+ 	lck_mtx_lock(&sta_lock);
+@@ -348,7 +385,7 @@
+ 		return ENXIO;
+ 	}
+ 	asked_leave = true;
+-	asked_join = false;
++	asked_rsn_audit = asked_join = false;
+ 	bzero(&asked_join_what, sizeof(asked_join_what));
+ 	bzero(&fallback, sizeof(fallback));
+ 	lck_mtx_unlock(&sta_lock);

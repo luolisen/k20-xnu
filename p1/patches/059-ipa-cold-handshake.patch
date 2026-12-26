@@ -1,0 +1,447 @@
+--- a/components/cellular/test-ipa-qmi.c
++++ b/components/cellular/test-ipa-qmi.c
+@@ -4,11 +4,12 @@
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <strings.h>
+ #include <assert.h>
+ #ifndef __unused
+ #define __unused __attribute__((unused))
+ #endif
+-#define hakios_tl(...) ((void)0)
++#define hakios_tl printf
+ #define QRTR_DEL_SERVER 5
+ #define QRTR_NEW_SERVER 4
+ #define QRTR_CONTROL 0xfffffffe
+@@ -17,7 +18,12 @@
+ struct qrtr_control {uint32_t command,words[4];};
+ struct smp2p {struct {uint32_t value;} entry[1];};
+ static struct {bool hardware;uint32_t restricted;} ripa;
+-static uint32_t qrtr_peer=0;
++static uint32_t qrtr_peer=0,last_port,mode,wan;
++static uint64_t clock_us;
++static unsigned locked,closes,lookup_fault,publish_fault,start_fault,setup_fault;
++static bool qrtr_peer_known;
++static bool ripa_serial_enter(void){assert(!locked);locked=1;return true;}
++static void ripa_serial_exit(bool external){assert(external && locked);locked=0;}
+ static unsigned sends,setups,starts,stops;
+ static int send_error;
+ static uint8_t last_packet[1024];static size_t last_size;
+@@ -26,19 +32,24 @@
+ static bool ripa_data_gsi_ready(void) {return gsi_ready;}
+ static struct hakios_qrtr_port ports[2]={{100},{101}};
+ static unsigned opens;
+-static uint64_t now_us(void) {return 1;}
+-static bool PE_parse_boot_argn(const char *s,void *p,size_t n) {assert(!strcmp(s,"ipa_preboot"));assert(n==4);*(uint32_t*)p=6;return true;}
+-static int qrtr_send(struct hakios_qrtr_port *p,uint32_t n,uint32_t q,const void *v,size_t z) {(void)p;(void)n;(void)q;assert(z<=sizeof last_packet);memcpy(last_packet,v,z);last_size=z;++sends;return send_error;}
++static uint64_t now_us(void) {return clock_us;}
++static bool PE_parse_boot_argn(const char *s,void *p,size_t n) {assert(n==4);
++  if(!strcmp(s,"p1_wan")){*(uint32_t*)p=wan;return !!wan;}
++  assert(!strcmp(s,"ipa_preboot"));*(uint32_t*)p=mode;return true;}
++static int qrtr_send(struct hakios_qrtr_port *p,uint32_t n,uint32_t q,const void *v,size_t z) {assert(p && p->number && n==qrtr_peer && q!=QRTR_CONTROL);last_port=q;assert(z<=sizeof last_packet);memcpy(last_packet,v,z);last_size=z;++sends;return send_error;}
+ static bool dsp_words(struct smp2p *p) {p->entry[0].value=ready_signal?2:0;return true;}
+ static int smp2p_entry(const struct smp2p *p,const char *s) {(void)p;(void)s;return 0;}
+-static bool hakios_ipa_data_setup(void) {++setups;return true;}
+-static bool raphael_ipa_data_start(void) {++starts;return true;}
++static bool hakios_ipa_data_setup(void) {++setups;return !setup_fault;}
++static bool raphael_ipa_data_start(void) {++starts;return !start_fault;}
+ static void raphael_ipa_data_stop(void) {++stops;}
+ static void raphael_modem_data_poll(void) {}
+ static struct hakios_qrtr_port *qrtr_open(void (*r)(void*,uint32_t,uint32_t,const void*,size_t),void (*s)(void*,bool,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t),void *c) {(void)r;(void)s;(void)c;assert(opens<2);return &ports[opens++];}
+-static void qrtr_close(struct hakios_qrtr_port *p) {(void)p;}
+-static int qrtr_out_packet(uint32_t a,uint32_t b,uint32_t c,uint32_t d,const void *e,size_t f) {(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
+-static int qrtr_lookup(struct hakios_qrtr_port *p,uint32_t a,uint32_t b,uint32_t c) {(void)p;(void)a;(void)b;(void)c;return 0;}
++static void qrtr_close(struct hakios_qrtr_port *p) {assert(p && !locked);closes++;}
++static int qrtr_out_packet(uint32_t a,uint32_t b,uint32_t c,uint32_t d,const void *e,size_t f) {assert(b==QRTR_CONTROL && c==qrtr_peer && d==QRTR_CONTROL && f==sizeof(struct qrtr_control));
++ struct qrtr_control ctrl;memcpy(&ctrl,e,sizeof ctrl);
++ assert(ctrl.command==a && ctrl.words[0]==0x31 && ctrl.words[1]==0x101 && ctrl.words[2]==1 && ctrl.words[3]==100);
++ return a==QRTR_NEW_SERVER?publish_fault:0;}
++static int qrtr_lookup(struct hakios_qrtr_port *p,uint32_t a,uint32_t b,uint32_t c) {assert(p==ports+1 && a==0x31 && b==1 && c==2);return lookup_fault;}
+ #include "hakios.raphael-ipa-wire.h"
+ static const uint8_t *qmi_field(const uint8_t *p,size_t n,uint8_t type,size_t *size) {
+   for(size_t i=7;i+3<=n;) {
+@@ -48,7 +59,24 @@
+ }
+ static bool ripa_data_opted_in(void);
+ #include "hakios.raphael-ipa-qmi.h"
+-static void reset(void) {memset(&ripa_qmi,0,sizeof ripa_qmi);opens=sends=setups=starts=stops=0;send_error=0;ready_signal=false;ripa.hardware=true;assert(ripa_qmi_start());ripa_client_server(NULL,true,0x31,1,2,0,200);}
++static void fresh(unsigned allow) {
++  if(ripa_qmi.started)ripa_qmi_stop();
++  memset(&ripa_qmi,0,sizeof ripa_qmi);opens=sends=setups=starts=stops=closes=0;
++  send_error=0;ready_signal=false;gsi_ready=true;qrtr_peer_known=true;
++  publish_fault=lookup_fault=setup_fault=start_fault=0;ripa.hardware=true;clock_us=1;mode=6;wan=allow;
++}
++static void reset(void) {
++  fresh(1);assert(ripa_qmi_start());ripa_data_tick();assert(ripa_qmi.published);
++  ripa_client_server(NULL,true,0x31,1,2,0,200);
++}
++static void completion(unsigned val,unsigned size,unsigned tag) {
++  uint8_t p[]={0,4,0,0x35,0,3+size,0,tag,size,0,val,0};
++  assert(size<=2);ripa_host_receive(NULL,0,301,p,10+size);
++}
++static void registration(unsigned val) {
++  uint8_t p[]={0,3,0,0x20,0,4,0,0x10,1,0,val};
++  ripa_host_receive(NULL,0,300,p,sizeof p);
++}
+ static void host(uint16_t id) {uint8_t p[]={0,3,0,id&255,id>>8,0,0};ripa_host_receive(NULL,0,300,p,sizeof p);}
+ static void answer(uint16_t txn,uint16_t error,uint32_t node) {uint8_t p[]={2,txn&255,txn>>8,0x21,0,7,0,2,4,0,error?1:0,0,error&255,error>>8};ripa_client_receive(NULL,node,200,p,sizeof p);}
+ static size_t filter_request(uint8_t *p,unsigned count) {
+@@ -91,19 +119,52 @@
+ }
+ int main(void) {
+   test_native_requests();
++  fresh(0);mode=5;assert(ripa_qmi_start() && !opens && !ripa_qmi.started);
++  fresh(0);lookup_fault=1;assert(!ripa_qmi_start() && !ripa_qmi.started && closes==2 && !locked);
++  fresh(0);qrtr_peer_known=false;assert(ripa_qmi_start());ripa_data_tick();assert(!ripa_qmi.published);
++  qrtr_peer_known=true;publish_fault=1;ripa_data_tick();assert(!ripa_qmi.published);
++  publish_fault=0;clock_us+=250000;ripa_data_tick();assert(ripa_qmi.published);
++  ripa_client_server(NULL,true,0x31,1,2,99,200);
++  ripa_client_server(NULL,true,0x31,1,1,0,200);
++  ripa_client_server(NULL,true,0x31,1,2,0,0);assert(!ripa_qmi.remote);
++  ripa_client_server(NULL,true,0x31,1,2,0,200);
++  registration(1);ripa_data_tick();assert(ripa_qmi.init_sent && !ripa_qmi.complete_sent && last_port==200);
++  assert(last_size==154 && last_packet[3]==0x21 && !qmi_field(last_packet,last_size,0x18,&(size_t){0}));
++  answer(1,0,0);ripa_data_tick();assert(ripa_qmi.complete_sent && last_port==300 && !ripa_qmi.uc_ready);
++  assert(last_packet[0]==4 && last_packet[3]==0x22 && last_size==14);
++  unsigned old=sends;
++  host(0x35);completion(1,0,1);completion(1,2,1);completion(2,1,1);completion(1,1,2);
++  assert(sends==old && !ripa_qmi.uc_ready);
++  completion(1,1,1);ripa_data_tick();assert(ripa_qmi.handshake && !starts && ripa_qmi.peer_port==300);
++  clock_us+=60000001;ripa_data_tick();assert(!ripa_qmi.data_failed);
++  ripa_qmi_stop();assert(!locked && closes==2 && stops==1);
++  old=sends;host(0x20);completion(1,1,1);assert(old==sends && !ripa_qmi.registered);
+   reset();assert(ripa_data_clock_available());ripa.hardware=false;assert(!ripa_data_clock_available());ripa.hardware=true;
+   gsi_ready=false;ripa_data_tick();assert(!setups && !ripa_qmi.init_sent && !starts);
+   gsi_ready=true;ripa_data_tick();assert(setups==1 && ripa_qmi.init_sent && !starts);
+-  send_error=1;host(0x20);host(0x35);assert(!ripa_qmi.registered && !ripa_qmi.uc_ready);
+-  send_error=0;host(0x20);host(0x35);assert(ripa_qmi.registered && ripa_qmi.uc_ready);
++  send_error=1;registration(1);completion(1,1,1);assert(!ripa_qmi.registered && !ripa_qmi.uc_ready);
++  send_error=0;registration(0);assert(!ripa_qmi.registered);
++  registration(2);assert(!ripa_qmi.registered);
++  registration(1);completion(1,1,1);assert(ripa_qmi.registered && ripa_qmi.uc_ready && ripa_qmi.peer_port==300);
+   answer(2,0,0);answer(1,0,99);assert(!ripa_qmi.init_accepted);
+   answer(1,0,0);assert(ripa_qmi.init_accepted);
+   send_error=1;ripa_data_tick();assert(!ripa_qmi.complete_sent && !starts);
+-  send_error=0;ripa_data_tick();assert(ripa_qmi.complete_sent && starts==1);
++  send_error=0;clock_us+=250000;ripa_data_tick();assert(ripa_qmi.complete_sent && starts==1 && last_port==300);
+   ripa_data_tick();assert(starts==1 && setups==1);
+   ripa_client_server(NULL,false,0x31,1,2,0,200);assert(ripa_qmi.data_failed && stops);ripa_data_tick();assert(starts==1);
+-  reset();ready_signal=true;ripa_data_tick();host(0x20);host(0x35);answer(1,94,0);ripa_data_tick();assert(ripa_qmi.data_failed && !starts);
++  reset();ready_signal=true;ripa_data_tick();host(0x20);completion(1,1,1);answer(1,94,0);ripa_data_tick();assert(ripa_qmi.data_failed && !starts && stops==1);
+   reset();uint8_t malformed[]={0,1,0,0x20,0,3,0,1,5,0};ripa_host_receive(NULL,0,300,malformed,sizeof malformed);assert(!ripa_qmi.registered);
+   host(0x23);assert(!ripa_qmi.registered && !ripa_qmi.uc_ready);
+-  puts("PASS actual IPA handshake and native GSI config/UL rule acceptance: exact response IDs, cache ownership, truncations, limit35, XLAT34, malformed atomicity, no invented installed notification");return 0;
++  reset();ripa_data_tick();completion(0,1,1);assert(stops==1 && ripa_qmi.data_failed && !ripa_qmi.uc_ready);
++  reset();ripa_data_tick();clock_us+=60000000;ripa_data_tick();assert(stops==1 && ripa_qmi.data_failed && !starts);
++  reset();ripa_data_tick();gsi_ready=false;ripa_data_tick();assert(stops==1 && ripa_qmi.data_failed);
++  reset();setup_fault=1;ripa_data_tick();assert(!sends && stops==1 && ripa_qmi.data_failed);
++  reset();ripa_data_tick();answer(1,0,0);ripa_data_tick();assert(!ripa_qmi.complete_sent);
++  registration(1);completion(1,1,1);start_fault=1;ripa_data_tick();assert(stops==1 && ripa_qmi.data_failed && !ripa_qmi.data_started);
++  reset();ripa_data_tick();ripa_client_server(NULL,true,0x31,1,2,0,201);assert(stops==1 && ripa_qmi.data_failed);
++  reset();send_error=1;ripa_data_tick();assert(!ripa_qmi.init_sent && setups==1);
++  clock_us+=250000;send_error=0;ripa_data_tick();assert(ripa_qmi.init_sent && setups==1);
++  ripa_qmi_stop();ripa_qmi_stop();assert(!locked && closes==2 && stops==1);
++  puts("PASS IPA control and GSI gates, both indication orders, cold packet, distinct ports, bad completion, failure cleanup and request cache");
++  return 0;
+ }
+--- a/kernel/bsd/dev/hakios.raphael-ipa-qmi.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-qmi.h
+@@ -6,7 +6,8 @@
+     uint16_t transaction;
+     bool started,published,init_sent,init_accepted,registered,uc_ready;
+     bool prepared,prepare_tried,complete_sent,data_started,data_failed;
+-    uint32_t next_retry;
++    bool wan_allowed,handshake;
++    uint64_t timed_from,next_retry,next_report;
+     /* Native INSTALL_FILTER_RULE accepts and caches; installation has its
+      * own later FILTER_INSTALLED notification. Never fabricate that event. */
+     uint8_t ul_rules[35][173],ul_count;
+@@ -87,7 +88,7 @@
+     size_t size=18+(size_t)count*4;
+     reply[5]=(uint8_t)(size-7);reply[6]=(uint8_t)((size-7)>>8);
+     int rc=qrtr_send(ripa_qmi.host,node,port,reply,size);
+-    ((void)0);
++    hakios_tl("p1qmi: cached rules=%u reply=%u\n",count,rc==0);
+ }
+ static bool ripa_config_valid(const uint8_t *p,size_t length)
+ {
+@@ -101,128 +102,186 @@
+     }
+     return true;
+ }
++/* Every caller below runs under qrtr_calling (or inside the link owner).
++ * A failed session is terminal until the next complete hardware boot. */
++static void ripa_qmi_fail(unsigned cause)
++{
++    if(ripa_qmi.data_failed)return;
++    ripa_qmi.data_failed=true;
++    hakios_tl("p1qmi: failed cause=%u prepared=%u request=%u accepted=%u registered=%u indicated=%u uc=%u wan=%u\n",
++        cause,ripa_qmi.prepared,ripa_qmi.init_sent,ripa_qmi.init_accepted,ripa_qmi.registered,
++        ripa_qmi.complete_sent,ripa_qmi.uc_ready,ripa_qmi.data_started);
++    if(ripa_qmi.prepare_tried)raphael_ipa_data_stop();
++    ripa_qmi.data_started=false;
++    ripa_qmi.prepared=false;
++}
+ static void ripa_host_receive(__unused void *context,uint32_t node,uint32_t port,const void *data,size_t length)
+ {
+     const uint8_t *p=data;
+-    if(node!=qrtr_peer || !ripa_qmi_valid(p,length) || p[0]!=0)return;
++    if(!ripa_qmi.started || !ripa_qmi.published || ripa_qmi.data_failed || !qrtr_peer_known ||
++       node!=qrtr_peer || !port || port>=QRTR_CONTROL || !ripa_qmi_valid(p,length) || p[0]!=0)return;
+     uint16_t transaction=raphael_ipa_u16(p+1),message=raphael_ipa_u16(p+3);
+-    if(message==0x20 || message==0x35) {
++    size_t n=0;
++    if(message==0x20) {
++        /* All three register fields are optional u8 flags in MiCode.
++         * cache only the port whose registration was acknowledged. */
++        bool interest=true,explicit_request=false;
++        for(size_t at=7;at<length;) {
++            uint8_t tag=p[at];size_t size=raphael_ipa_u16(p+at+1);
++            if(tag<0x10 || (tag<=0x12 && (size!=1 || p[at+3]>1)))return;
++            if(tag==0x10){explicit_request=true;interest=p[at+3]==1;}
++            at+=3+size;
++        }
++        if(ripa_qmi.registered && port!=ripa_qmi.peer_port)return;
+         if(ripa_qmi_reply(node,port,transaction,message,0))return;
+-        ripa_qmi.peer_node=node;ripa_qmi.peer_port=port;
+-        if(message==0x20)ripa_qmi.registered=true;
+-        else ripa_qmi.uc_ready=true;
+-        ((void)0);
++        hakios_tl("p1qmi: registration explicit=%u interest=%u reply=1\n",explicit_request,interest);
++        if(!interest){if(ripa_qmi.registered)ripa_qmi_fail(9);return;}
++        ripa_qmi.peer_node=node;ripa_qmi.peer_port=port;ripa_qmi.registered=true;
++    } else if(message==0x35) {
++        const uint8_t *v=qmi_field(p,length,1,&n);
++        if(!v || n!=1 || *v>1) {
++            hakios_tl("p1qmi: invalid completion field\n");return;
++        }
++        if(ripa_qmi_reply(node,port,transaction,message,0))return;
++        hakios_tl("p1qmi: modem completion status=%u reply=1\n",*v);
++        if(!*v){ripa_qmi_fail(5);return;}
++        ripa_qmi.uc_ready=true;
+     } else if(message==0x27) {
+-        /* Xiaomi ipa_clients/ipa_mhi_client.c:2818: GSI transport skips
+-         * MHI sync programming and returns 0. This is the native no-op. */
+         if(!ripa_config_valid(p,length))return;
+         if(!ripa_qmi_reply(node,port,transaction,message,0))ripa_qmi.config_accepted=true;
+-        ((void)0);
+     } else if(message==0x23) {
+         ripa_qmi_filter_request(node,port,transaction,p,length);
+     } else if(message==0x24) {
+-        /* Peer notification, not a claim that AP filters were installed. */
++        /* Peer notification only. Never synthesize FILTER_INSTALLED. */
+         ripa_qmi_reply(node,port,transaction,message,0);
+     } else {
+         ripa_qmi_reply(node,port,transaction,message,94);
+-        ((void)0);
++        hakios_tl("p1qmi: unsupported request=%u\n",message);
+     }
+ }
+ static void ripa_client_receive(__unused void *context,uint32_t node,uint32_t port,const void *data,size_t length)
+ {
+     const uint8_t *p=data;
+-    if(node!=ripa_qmi.node || port!=ripa_qmi.remote || !ripa_qmi.init_sent ||
++    if(!ripa_qmi.started || ripa_qmi.data_failed || ripa_qmi.init_accepted ||
++       node!=ripa_qmi.node || port!=ripa_qmi.remote || !ripa_qmi.init_sent ||
+        !ripa_qmi_valid(p,length) || p[0]!=2 || raphael_ipa_u16(p+1)!=ripa_qmi.transaction ||
+        raphael_ipa_u16(p+3)!=0x21)return;
+     size_t size=0;const uint8_t *v=qmi_field(p,length,2,&size);
+     if(!v || size!=4)return;
+     uint16_t result=raphael_ipa_u16(v),error=raphael_ipa_u16(v+2);
+-    ripa_qmi.init_accepted=!result && !error;
+-    if(result || error)ripa_qmi.data_failed=true;
+-    ((void)0);
++    hakios_tl("p1qmi: init response result=%u error=%u matched=1\n",result,error);
++    if(result || error){ripa_qmi_fail(4);return;}
++    ripa_qmi.init_accepted=true;
+ }
+ static void ripa_client_server(__unused void *context,bool arrived,uint32_t service,uint32_t version,uint32_t instance,uint32_t node,uint32_t port)
+ {
+-    if(service!=0x31 || version!=1 || instance!=2 || !ripa_qmi.started)return;
++    if(service!=0x31 || version!=1 || instance!=2 || !ripa_qmi.started || ripa_qmi.data_failed ||
++       !qrtr_peer_known || node!=qrtr_peer || !port || port>=QRTR_CONTROL)return;
+     if(!arrived) {
+-        if(node==ripa_qmi.node && port==ripa_qmi.remote) {
+-            raphael_ipa_data_stop();ripa_qmi.data_failed=true;
+-            ((void)0);
+-        }
++        if(node==ripa_qmi.node && port==ripa_qmi.remote)ripa_qmi_fail(1);
+         return;
+     }
++    if(ripa_qmi.remote && port!=ripa_qmi.remote){ripa_qmi_fail(2);return;}
+     ripa_qmi.node=node;ripa_qmi.remote=port;
++    hakios_tl("p1qmi: peer service=49 version=1 instance=2\n");
+ }
+ static void ripa_qmi_stop(void)
+ {
+-    raphael_ipa_data_stop();
+-    ripa_qmi.started=false;
+-    if(ripa_qmi.published && ripa_qmi.host) {
+-        struct qrtr_control gone={.command=QRTR_DEL_SERVER,.words={0x31,0x101,QRTR_US,ripa_qmi.host->number}};
+-        qrtr_out_packet(QRTR_DEL_SERVER,QRTR_CONTROL,qrtr_peer,QRTR_CONTROL,&gone,sizeof gone);
+-    }
+-    if(ripa_qmi.host)qrtr_close(ripa_qmi.host);
+-    if(ripa_qmi.client)qrtr_close(ripa_qmi.client);
++    bool external=ripa_serial_enter();
++    struct hakios_qrtr_port *host=ripa_qmi.host,*client=ripa_qmi.client;
++    if(ripa_qmi.started) {
++        ripa_qmi.started=false;
++        if(ripa_qmi.prepare_tried)raphael_ipa_data_stop();
++        bool gone=true;
++        if(ripa_qmi.published && host) {
++            struct qrtr_control del={.command=QRTR_DEL_SERVER,.words={0x31,0x101,QRTR_US,host->number}};
++            gone=qrtr_out_packet(QRTR_DEL_SERVER,QRTR_CONTROL,qrtr_peer,QRTR_CONTROL,&del,sizeof del)==0;
++        }
++        hakios_tl("p1qmi: stop withdrawn=%u handshake=%u wan=%u failed=%u\n",
++            gone,ripa_qmi.handshake,ripa_qmi.data_started,ripa_qmi.data_failed);
++    }
+     bzero(&ripa_qmi,sizeof ripa_qmi);
++    ripa_serial_exit(external);
++    if(host)qrtr_close(host);
++    if(client)qrtr_close(client);
+ }
+ static bool ripa_qmi_start(void)
+ {
+-    ((void)0);
+-    if(!ripa.hardware)return true;
+-    if(ripa_qmi.started)return true;
++    if(!ripa.hardware || !ripa_data_opted_in())return true;
++    bool external=ripa_serial_enter();
++    if(ripa_qmi.started){ripa_serial_exit(external);return true;}
+     ripa_qmi.host=qrtr_open(ripa_host_receive,NULL,NULL);
+     ripa_qmi.client=qrtr_open(ripa_client_receive,ripa_client_server,NULL);
+-    if(!ripa_qmi.host || !ripa_qmi.client)goto fail;
++    if(!ripa_qmi.host || !ripa_qmi.client || qrtr_lookup(ripa_qmi.client,0x31,1,2)) {
++        ripa_serial_exit(external);
++        ripa_qmi_stop();return false;
++    }
++    uint32_t wan=0;
++    ripa_qmi.wan_allowed=PE_parse_boot_argn("p1_wan",&wan,sizeof wan) && wan==1;
++    ripa_qmi.timed_from=now_us();
+     ripa_qmi.started=true;
+-    struct qrtr_control publish={.command=QRTR_NEW_SERVER,.words={0x31,0x101,QRTR_US,ripa_qmi.host->number}};
+-    if(qrtr_out_packet(QRTR_NEW_SERVER,QRTR_CONTROL,qrtr_peer,QRTR_CONTROL,&publish,sizeof publish))goto fail;
+-    ripa_qmi.published=true;
+-    if(qrtr_lookup(ripa_qmi.client,0x31,1,2))goto fail;
+-    return true;
+-fail:
+-    ripa_qmi_stop();return false;
++    hakios_tl("p1qmi: waiting for IPA service wan_allowed=%u\n",ripa_qmi.wan_allowed);
++    ripa_serial_exit(external);
++    return true;
+ }
+ static void ripa_data_tick(void)
+ {
+-    static uint64_t next_report;
++    if(!ripa_qmi.started || ripa_qmi.data_failed)return;
+     uint64_t now=now_us();
+-    if(ripa_data_opted_in() && now>=next_report) {
++    if(!ripa.hardware || (ripa_qmi.prepared && !ripa_data_gsi_ready())){ripa_qmi_fail(7);return;}
++    if(!ripa_qmi.handshake && now-ripa_qmi.timed_from>=60000000ull){ripa_qmi_fail(6);return;}
++    if(now>=ripa_qmi.next_report) {
+         struct smp2p status;bool valid=dsp_words(&status);
+         int entry=valid?smp2p_entry(&status,"ipa"):-1;
+-        ((void)0);
+-        next_report=now+10000000;
+-    }
+-    if(!ripa.hardware || !ripa_data_opted_in() || ripa_qmi.data_failed)return;
++        hakios_tl("p1qmi: state peer=%u published=%u service=%u gsi=%u smp2p=%u registered=%u accepted=%u indicated=%u uc=%u wan=%u\n",
++            qrtr_peer_known,ripa_qmi.published,!!ripa_qmi.remote,ripa_data_gsi_ready(),entry>=0,
++            ripa_qmi.registered,ripa_qmi.init_accepted,ripa_qmi.complete_sent,ripa_qmi.uc_ready,ripa_qmi.data_started);
++        ripa_qmi.next_report=now+10000000;
++    }
++    if(!qrtr_peer_known || now<ripa_qmi.next_retry)return;
++    if(!ripa_qmi.published) {
++        struct qrtr_control publish={.command=QRTR_NEW_SERVER,.words={0x31,0x101,QRTR_US,ripa_qmi.host->number}};
++        if(qrtr_out_packet(QRTR_NEW_SERVER,QRTR_CONTROL,qrtr_peer,QRTR_CONTROL,&publish,sizeof publish)) {
++            ripa_qmi.next_retry=now+250000;return;
++        }
++        ripa_qmi.published=true;
++        hakios_tl("p1qmi: published service=49 version=1 instance=1\n");
++    }
++    if(!ripa_qmi.remote || !ripa_data_gsi_ready())return;
+     if(!ripa_qmi.prepare_tried) {
+-        /* Raphael's vendor SMP2P IPA input is a clock query, not the
+-         * SC7180 setup-ready protocol. Require the real EE0 enabled bit. */
+-        if(!ripa_qmi.started || !ripa_qmi.remote || !ripa_data_gsi_ready())return;
+         ripa_qmi.prepare_tried=true;
+         ripa_qmi.prepared=hakios_ipa_data_setup();
+-        if(!ripa_qmi.prepared) {ripa_qmi.data_failed=true;return;}
+-        ((void)0);
+-    }
+-    if(!ripa_qmi.started || !ripa_qmi.remote)return;
++        if(!ripa_qmi.prepared){ripa_qmi_fail(3);return;}
++    }
+     if(!ripa_qmi.init_sent) {
+-        uint8_t p[RAPHAEL_IPA_INIT_BYTES+4];
+-        if(!ripa_qmi.transaction)ripa_qmi.transaction=1;
++        /* Cold boot, no optional is_ssr_bootup TLV (MiCode service.c:511). */
++        uint8_t p[RAPHAEL_IPA_INIT_BYTES];
++        ripa_qmi.transaction=1;
+         size_t n=raphael_ipa_init_packet(p,sizeof p,ripa_qmi.transaction,ripa.restricted);
+-        if(!n) {ripa_qmi.data_failed=true;return;}
+-        /* Explicit fresh/uC state, matching the board's QMI optional TLV. */
+-        p[n++]=0x18;p[n++]=1;p[n++]=0;p[n++]=ripa_qmi.uc_ready?1:0;
+-        p[5]=(uint8_t)(n-7);p[6]=(uint8_t)((n-7)>>8);
+-        ripa_qmi.init_sent=qrtr_send(ripa_qmi.client,ripa_qmi.node,ripa_qmi.remote,p,n)==0;
+-        if(ripa_qmi.init_sent)((void)0);
++        if(n!=sizeof p){ripa_qmi_fail(8);return;}
++        if(qrtr_send(ripa_qmi.client,ripa_qmi.node,ripa_qmi.remote,p,n)) {
++            ripa_qmi.next_retry=now+250000;return;
++        }
++        ripa_qmi.init_sent=true;ripa_qmi.timed_from=now;
++        hakios_tl("p1qmi: cold init bytes=%u ssr=0\n",(unsigned)n);
+         return;
+     }
+-    if(ripa_qmi.init_accepted && ripa_qmi.uc_ready && ripa_qmi.registered && !ripa_qmi.complete_sent) {
++    if(ripa_qmi.init_accepted && ripa_qmi.registered && !ripa_qmi.complete_sent) {
+         uint8_t p[]={4,2,0,0x22,0,7,0,2,4,0,0,0,0,0};
+-        ripa_qmi.complete_sent=qrtr_send(ripa_qmi.host,ripa_qmi.peer_node,ripa_qmi.peer_port,p,sizeof p)==0;
+-        if(ripa_qmi.complete_sent)((void)0);
+-    }
+-    if(ripa_qmi.complete_sent && !ripa_qmi.data_started) {
+-        ripa_qmi.data_started=raphael_ipa_data_start();
+-        if(!ripa_qmi.data_started)ripa_qmi.data_failed=true;
+-    }
+-    raphael_modem_data_poll();
+-}
++        if(qrtr_send(ripa_qmi.host,ripa_qmi.peer_node,ripa_qmi.peer_port,p,sizeof p)) {
++            ripa_qmi.next_retry=now+250000;return;
++        }
++        ripa_qmi.complete_sent=true;
++        hakios_tl("p1qmi: master indication sent=1 uc_at_send=%u\n",ripa_qmi.uc_ready);
++    }
++    if(ripa_qmi.complete_sent && ripa_qmi.uc_ready && !ripa_qmi.handshake) {
++        ripa_qmi.handshake=true;
++        hakios_tl("p1qmi: handshake complete=1 wan_allowed=%u\n",ripa_qmi.wan_allowed);
++        if(ripa_qmi.wan_allowed) {
++            ripa_qmi.data_started=raphael_ipa_data_start();
++            if(!ripa_qmi.data_started){ripa_qmi_fail(10);return;}
++            hakios_tl("p1qmi: WAN channels started=1\n");
++        }
++    }
++    if(ripa_qmi.prepared)raphael_modem_data_poll();
++}
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -5263,6 +5263,19 @@
+ 	return true;
+ }
+ 
++/* The GLINK worker owns qrtr_calling around both delivery and tick.
++ * Use the same lock when the DSP thread publishes or detaches an owner.
++ * The detached ports are closed AFTER unlocking (qrtr_close takes it). */
++static bool ripa_serial_enter(void)
++{
++    bool external=current_thread()!=link_thread_is;
++    if (external) lck_mtx_lock(&qrtr_calling);
++    return external;
++}
++static void ripa_serial_exit(bool external)
++{
++    if (external) lck_mtx_unlock(&qrtr_calling);
++}
+ #include "hakios.raphael-ipa-qmi.h"
+ 
+ static bool

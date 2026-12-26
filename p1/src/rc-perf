@@ -1,0 +1,5 @@
+/redwood/bin/hello_dyn K20-P1-UI
+/redwood/bin/hwtelemetry &
+/redwood/bin/battery_test 5 10 &
+/redwood/bin/ui-drag
+/redwood/bin/hello_dyn K20-P1-UI-end

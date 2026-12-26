@@ -1,0 +1,113 @@
+diff --git a/kernel/bsd/dev/hakios.wifi.c b/kernel/bsd/dev/hakios.wifi.c
+index 9b40869..d37b055 100644
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -5488,6 +5488,9 @@ radio_enter(uint64_t address, uint64_t physical, uint64_t size, uint64_t attribu
+ static bool
+ radio_space_find(void)
+ {
++	/* A previous inactive lease cannot prove that another driver has not
++	 * since claimed its match or context. A failed scan invalidates it too. */
++	radio_space.found = false;
+ 	bool used[256] = { false };
+ 	uint32_t scr0 = get(&apps_smmu, "scr0", SMMU_SCR0), idr0 = get(&apps_smmu, "idr0", SMMU_IDR0);
+ 	uint32_t idr1 = get(&apps_smmu, "idr1", SMMU_IDR1), matches = idr0 & 0xff, contexts = idr1 & 0xff;
+@@ -5526,8 +5529,13 @@ radio_space_find(void)
+ 		printf("wifi: %u: the SMMU has no match register or no context left\n", step);
+ 		return false;
+ 	}
+-	apps_smmu_second.phys = apps_smmu.phys + radio_space.page;
+-	apps_smmu_context.phys = apps_smmu.phys + (radio_space.pages + radio_space.context) * radio_space.page;
++	uint32_t second_pa = apps_smmu.phys + radio_space.page;
++	uint32_t context_pa = apps_smmu.phys + (radio_space.pages + radio_space.context) * radio_space.page;
++	/* need() caches mappings, so switching physical pages must also switch VA. */
++	if (apps_smmu_second.phys != second_pa) apps_smmu_second.base = 0;
++	if (apps_smmu_context.phys != context_pa) apps_smmu_context.base = 0;
++	apps_smmu_second.phys = second_pa;
++	apps_smmu_context.phys = context_pa;
+ 	printf("wifi: %u: free: match register %u (smr %#x, s2cr %#x) and context %u, whose registers are at %#x; the SMMU's "
+ 	    "pages are of %#x bytes, %u before the contexts'\n", step, radio_space.match, radio_space.old_smr,
+ 	    radio_space.old_s2cr, radio_space.context, apps_smmu_context.phys, radio_space.page, radio_space.pages);
+@@ -5642,6 +5650,7 @@ radio_space_off(void)
+ 	get(&apps_smmu, "s2cr", SMMU_S2CR(radio_space.match));
+ 	get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR);
+ 	radio_space.on = false;
++	radio_space.found = false;
+ }
+ 
+ static bool
+@@ -5665,36 +5674,31 @@ icnss_smmu_prepare(void)
+ static bool
+ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long long *address)
+ {
++	if (!address || !size || size > RADIO_ADDRESSES_SIZE) return false;
+ 	size = (size + 4095) & ~4095ull;
+-	if (radio_space.next + size > RADIO_ADDRESSES_SIZE) {
+-		return false;
+-	}
+-	*address = RADIO_ADDRESSES + radio_space.next;
+-	radio_space.next += size;
+-	if (whole) {
+-		radio_space.wanted = 2;
+-	}
+-	if (radio_space.wanted != 2) {
+-		printf("wifi: %u: THE RADIO IS NOT SHOWN the %llu KB of ours at %#llx that the driver will know as %#llx: that takes "
+-		    "a context of the SMMU (wifi_smmu=2)\n", step, size >> 10, physical, *address);
+-		return true;
+-	}
+-	lck_mtx_lock(&hakios_smmu_lock);       /* (the sound may be looking for a free context at the same time) */
+-	if ((!radio_space.found && !radio_space_find()) || !radio_enter(*address, physical, size, attributes)) {
++	lck_mtx_lock(&hakios_smmu_lock);
++	if (radio_space.next > RADIO_ADDRESSES_SIZE - size) {
+ 		lck_mtx_unlock(&hakios_smmu_lock);
+ 		return false;
+ 	}
+-	printf("wifi: %u: the radio is to see %llu KB of ours (%#llx) at %#llx\n", step, size >> 10, physical, *address);
+-	if (!radio_space.on) {
+-		bool on = radio_space_on();
+-
+-		lck_mtx_unlock(&hakios_smmu_lock);
+-		return on;
++	uint64_t at = RADIO_ADDRESSES + radio_space.next;
++	if (whole) radio_space.wanted = 2;
++	bool good = true;
++	if (radio_space.wanted == 2) {
++		/* Re-scan immediately before installing any inactive context. */
++		good = (radio_space.on || radio_space_find()) && radio_enter(at, physical, size, attributes);
++		if (good && !radio_space.on) good = radio_space_on();
++		else if (good) {
++			put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, radio_space.context);
++			put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
++		}
++	}
++	if (good) {
++		*address = at;
++		radio_space.next += size;
+ 	}
+ 	lck_mtx_unlock(&hakios_smmu_lock);
+-	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, radio_space.context);
+-	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+-	return true;
++	return good;
+ }
+ 
+ bool
+diff --git a/tools/check-camera-wifi-lease.py b/tools/check-camera-wifi-lease.py
+index 5fce114..931f097 100644
+--- a/tools/check-camera-wifi-lease.py
++++ b/tools/check-camera-wifi-lease.py
+@@ -50,8 +50,13 @@ int main(void){
+  mem[SMMU_SMR(1)/4]=0x80001000;mem[SMMU_S2CR(1)/4]=0; /* another consumer */
+  mem[0x81000/4]=0x127;mem[(0x81000+0x20)/4]=0x88888000;
+  radio_space.match=0;radio_space.context=1;radio_space.found=true;radio_space.on=false;
+- unsigned long long address;
++ apps_smmu_context.phys=apps_smmu_context.base=0x15081000; /* cached previous mapping */
++ unsigned long long address=0;
++ assert(!radio_map(0x90000000,~0ull,0,&address)&&!address&&!radio_space.next&&!locked);
++ assert(!radio_map(0x90000000,0,0,&address)&&!address&&!radio_space.next&&!locked);
+  assert(radio_map(0x90000000,4096,0,&address));
++ assert(!apps_smmu_context.base&&apps_smmu_context.phys==0x15082000);
++ assert(address==RADIO_ADDRESSES&&radio_space.next==4096);
+  assert(!locked&&enters==1&&ons==1&&radio_space.context==2&&radio_space.match==2);
+  assert(mem[SMMU_SMR(0)/4]==0x86200840&&mem[SMMU_S2CR(0)/4]==1);
+  assert(mem[0x81000/4]==0x127&&mem[(0x81000+0x20)/4]==0x88888000);

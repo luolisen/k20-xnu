@@ -1,0 +1,329 @@
+diff --git a/xnuloader/computer-link-usb-wait.inc b/xnuloader/computer-link-usb-wait.inc
+index 9d34c36..62908af 100644
+--- a/xnuloader/computer-link-usb-wait.inc
++++ b/xnuloader/computer-link-usb-wait.inc
+@@ -6,6 +6,13 @@ usb_wait(uint8_t endpoint)
+     static uint64_t last_pet;
+     uint64_t freq=READ_SYSREG(CNTFRQ_EL0), began=READ_SYSREG(CNTVCT_EL0);
+     for (;;) {
++#ifdef P1_USB_IDLE_SECONDS
++        if (running_live==NULL && p1_last_usb_progress && freq &&
++            READ_SYSREG(CNTVCT_EL0) - p1_last_usb_progress > P1_USB_IDLE_SECONDS * freq) {
++            if (endpoint!=0xff) (void)USB->abort_xfer(endpoint);
++            reboot();
++        }
++#endif
+         uint32_t msg=UsbDeviceEventNoEvent;
+         uint64_t size=0;
+         usb_device_event_data data;
+@@ -27,8 +34,12 @@ usb_wait(uint8_t endpoint)
+         }
+         if (msg==UsbDeviceEventTransferNotification && data.transfer.endpoint_index==endpoint) {
+             if (data.transfer.status==UsbDeviceTransferStatusActive) { cd_active_events++; continue; }
+-            if (data.transfer.status==UsbDeviceTransferStatusCompleteOK)
++            if (data.transfer.status==UsbDeviceTransferStatusCompleteOK) {
++#ifdef P1_USB_IDLE_SECONDS
++                if (data.transfer.bytes_completed) p1_last_usb_progress=READ_SYSREG(CNTVCT_EL0);
++#endif
+                 return (int64_t)data.transfer.bytes_completed;
++            }
+             (void)USB->abort_xfer(endpoint); return -1;
+         }
+         if (running_live!=NULL && READ_SYSREG(CNTVCT_EL0)-began>3*freq) {
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index 6f70c54..c68adfb 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -36,7 +36,6 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+ #define RESIDENT_RD_RESERVE 0x30000000ULL         /* RAM that must remain for the kernel itself */
+ #define PAGE_SIZE_MAX       0x4000ULL
+ 
+-#define LOG_PARTITION       u"logdump"
+ #define CHECKPOINT_SELFTEST 999
+ #define PANIC_LOG_SIZE      0x80000u
+ #define NVRAM_BANK_SIZE     0x2000u
+@@ -256,46 +255,7 @@ clean_dcache(uint64_t start, uint64_t end)
+ }
+ 
+ /* ------------------------------------------------------------------------ */
+-/* Log persistence: raw write to a GPT partition (phone only)               */
+-
+-static efi_block_io *
+-find_log_partition(void)
+-{
+-	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+-	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+-	static const char16 want[] = LOG_PARTITION;
+-	efi_handle *handles;
+-	uint64_t count;
+-
+-	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
+-		return NULL;
+-	}
+-	for (uint64_t i = 0; i < count; i++) {
+-		efi_partition_info *info;
+-		efi_block_io *bio;
+-		int match = 1;
+-
+-		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2) {
+-			continue;
+-		}
+-		for (unsigned k = 0; k < sizeof(want) / sizeof(want[0]); k++) {
+-			if (info->name[k] != want[k]) {
+-				match = 0;
+-				break;
+-			}
+-		}
+-		if (match && !EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
+-			return bio;
+-		}
+-	}
+-	return NULL;
+-}
+-
+-/*
+- * The "staged" buffer holds the loader log followed by the kernel log of the
+- * last run. It is what gets written to the log partition and what the host
+- * fetches over USB (fastboot get_staged).
+- */
++/* RAM log staging for upload over USB or the QEMU console. */
+ static char out_buf[2 * 1024 * 1024];
+ /* the storage's reads for the kernel land here (block_poll); also where the log is read back */
+ #define BLOCK_BUFFER_SIZE  (4u << 20)
+@@ -327,59 +287,19 @@ compose_logs(const char *klog, uint64_t klog_len)
+ }
+ 
+ static int hc_list_is_uefis(void);
+-static int hc_log_skips;                /* logs not written this run (said twice at most) */
+-static int persist_logs;
++/* P1 RAM loader never persists logs. */
+ static void hc_print_state(const char *when);
+ static void hc_take_back(const char *when);
+ 
+ static void
+ write_logs(const char *klog, uint64_t klog_len)
+ {
+-	efi_block_io *bio = persist_logs ? find_log_partition() : NULL;
+-
+ 	compose_logs(klog, klog_len);
+-	if (bio == NULL) {
+-		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
+-		if (klog != NULL) {
+-			print("\n== KERNEL LOG ==\n");
+-			for (uint64_t i = 0; i < klog_len; i++) {
+-				put_char(klog[i]);
+-			}
+-			print("\n== END OF LOG ==\n");
+-		}
+-		return;
+-	}
+-	uint64_t bs = bio->media->block_size;
+-	uint64_t len = (staged_len + 1 + bs - 1) / bs * bs;
+-	efi_status ws, rs = 0;
+-	int same = 0;
+-
+-	/* only through UEFI's own transfer list (see hc_take_back) */
+-	if (!hc_list_is_uefis()) {
+-		if (hc_log_skips++ < 2) {
+-			hc_print_state("log not written");
+-			print("log: NOT WRITTEN to logdump: UEFI's transfer list is not the one in the controller\n");
+-		}
+-		compose_logs(klog, klog_len);
+-		return;
+-	}
+-	ws = bio->write_blocks(bio, bio->media->media_id, 0, len, out_buf);
+-
+-	if (!EFI_ERROR(ws)) {
+-		bio->flush_blocks(bio);
+-		/*
+-		 * And read back: that the log is in the partition is what a run of the kernel's own UFS
+-		 * driver must leave possible (the controller is shared with this one). The line goes into
+-		 * the copy the host fetches over USB, not into the partition, which already has the rest.
+-		 */
+-		if (len <= sizeof(block_buffer)) {
+-			rs = bio->read_blocks(bio, bio->media->media_id, 0, len, block_buffer);
+-			same = !EFI_ERROR(rs) && memcmp(block_buffer, out_buf, len) == 0;
+-		}
++	if (klog != NULL) {
++		print("\n== KERNEL LOG ==\n");
++		for (uint64_t i = 0; i < klog_len; i++) put_char(klog[i]);
++		print("\n== END OF LOG ==\n");
+ 	}
+-	print("log: %d bytes written to logdump (%x), read back %s (%x)\n", len, ws,
+-	    EFI_ERROR(ws) ? "not tried" : same ? "the same" : "DIFFERENT", rs);
+-	compose_logs(klog, klog_len);
+ }
+ 
+ static void
+@@ -2098,7 +2018,6 @@ block_start(void)
+ 		print("ufs: the kernel's own transfer list is not offered: the controller is not as UEFI keeps it\n");
+ 	}
+ 	hc_refused_reads = 0;
+-	hc_log_skips = 0;
+ 	/* per run, like the two above: this loader stays resident across runs, and a tally carried
+ 	 * over from the run before is read as this one's */
+ 	block_writes = block_writes_refused = block_write_bytes = 0;
+@@ -2232,54 +2151,10 @@ block_poll(void)
+ 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
+ 			bytes = 0;
+ 		} else if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_FAST || op == BLOCK_OP_FLUSH) {
+-			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
+-				/* not darwin, or not past what the build writes from the computer: never */
+-				if (block_writes_refused++ < 8) {
+-					print("ufs: a write of %d blocks from %d of %s: REFUSED\n", count, lba,
+-					    block_shared.part[part].name);
+-				}
+-				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
+-				bytes = 0;
+-			} else if (op == BLOCK_OP_FLUSH) {
+-				s = bio->flush_blocks(bio);
+-				bytes = 0;
+-			} else if (op == BLOCK_OP_WRITE_FAST) {
+-				flush_dcache((uint64_t)(uintptr_t)block_buffer,
+-				    (uint64_t)(uintptr_t)block_buffer + bytes);
+-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+-				if (!EFI_ERROR(s)) {
+-					block_writes++;
+-					block_write_bytes += bytes;
+-				}
+-			} else {
+-				/*
+-				 * The kernel filled the buffer and cleaned its lines of it; drop whatever this
+-				 * core holds, write, and read back -- the answer says the blocks hold what the
+-				 * kernel gave, or the write is no good. The read back overwrites the buffer,
+-				 * which the kernel does not need: it has the data.
+-				 */
+-				uint32_t want;
+-
+-				flush_dcache((uint64_t)(uintptr_t)block_buffer,
+-				    (uint64_t)(uintptr_t)block_buffer + bytes);
+-				want = ufs_crc32(block_buffer, bytes);
+-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+-				if (!EFI_ERROR(s)) {
+-					s = bio->flush_blocks(bio);
+-                    if (!EFI_ERROR(s)) s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+-					flush_dcache((uint64_t)(uintptr_t)block_buffer,
+-					    (uint64_t)(uintptr_t)block_buffer + bytes);
+-					if (!EFI_ERROR(s) && ufs_crc32(block_buffer, bytes) != want) {
+-						print("ufs: %d blocks from %d of darwin read back DIFFERENT\n",
+-						    count, lba);
+-						s = 0x800000000000000AULL;      /* EFI_VOLUME_CORRUPTED */
+-					}
+-				}
+-				if (!EFI_ERROR(s)) {
+-					block_writes++;
+-					block_write_bytes += bytes;
+-				}
+-			}
++			/* RAM profile: reject all writes and flushes regardless of boot arguments. */
++			block_writes_refused++;
++			s = 0x800000000000000FULL; /* EFI_ACCESS_DENIED */
++			bytes = 0;
+ 		} else if (op == BLOCK_OP_READ) {
+ 			s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+ 			/* what the controller wrote is in memory; drop whatever this core held of the buffer */
+@@ -2685,13 +2560,17 @@ parse_payload(struct payload_info *pi, int verbose)
+ 		print("no payload at %x (magic %x)\n", PAYLOAD_BASE, (uint64_t)ph->magic);
+ 		return 0;
+ 	}
++	if (ph->size > PAYLOAD_MAX_SIZE - 0x100000 - sizeof(*ph)) return 0;
+ 	const uint8_t *p = (const uint8_t *)(ph + 1), *pend = p + ph->size;
+ 	while (p + sizeof(struct payload_entry) <= pend) {
+ 		const struct payload_entry *e = (const struct payload_entry *)p;
+ 		const char *text = (const char *)(p + sizeof(*e));
+-		if (e->name[0] == 0) {
+-			break;
+-		}
++		if (e->name[0] == 0) return e->size == 0 && e->reserved == 0 && p + sizeof(*e) == pend;
++		if (e->reserved || e->name[15] || !e->size ||
++		    e->size > (uint64_t)(pend - p) - sizeof(*e) ||
++		    ((e->size + 15ULL) & ~15ULL) > (uint64_t)(pend - p) - sizeof(*e)) return 0;
++		if (!str_eq(e->name, "kernel") && !str_eq(e->name, "ramdisk") && !str_eq(e->name, "loader.efi") &&
++		    text[e->size - 1] != 0) return 0;
+ 		if (verbose) {
+ 			print("payload entry '%s' size %x\n", e->name, (uint64_t)e->size);
+ 		}
+@@ -2713,7 +2592,7 @@ parse_payload(struct payload_info *pi, int verbose)
+ 		}
+ 		p += sizeof(*e) + ((e->size + 15) & ~15u);
+ 	}
+-	return 1;
++	return 0;
+ }
+ 
+ /* ------------------------------------------------------------------------ */
+@@ -2886,7 +2765,9 @@ choose_window(const struct payload_info *pi)
+  */
+ static int starts_with(const char *s, const char *prefix);
+ 
+-#include "recovery-load.inc"
++#if RAPHAEL_DATA_ARMED
++#error "P1 RAM loader requires a read-only kernel and loader configuration"
++#endif
+ 
+ static int
+ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -3697,6 +3578,9 @@ usb_start(void)
+  */
+ static int usb_debug_fault;
+ static uint64_t cd_send_errors,cd_event_errors,cd_duplicate_attach,cd_active_events,cd_timeouts,cd_last_status;
++/* Power-cycle an unattended RAM session after three minutes without USB progress. */
++#define P1_USB_IDLE_SECONDS 180ULL
++static uint64_t p1_last_usb_progress;
+ #include "computer-link-usb-wait.inc"
+ 
+ static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+@@ -3830,6 +3714,10 @@ static void
+ fb_command(char *cmd)
+ {
+ 	int busy = running_live != NULL;
++	if (starts_with(cmd, "oem read-part") || starts_with(cmd, "oem hang")) {
++		fb_reply("FAIL", "unavailable in P1 RAM mode");
++		return;
++	}
+ 	if (cn_command(cmd)) return;
+ 	if (cl_loader_command(cmd)) return;
+ 
+@@ -4028,6 +3916,7 @@ fb_command(char *cmd)
+ static void
+ usb_command_loop(void)
+ {
++	p1_last_usb_progress = READ_SYSREG(CNTVCT_EL0);
+ 	screen_quiet = 1;
+ 	for (;;) {
+ 		char cmd[128];
+@@ -4047,6 +3936,7 @@ usb_command_loop(void)
+ 		memcpy(cmd, usb_rx_buf, (size_t)n);
+ 		cmd[n] = 0;
+ 		fb_command(cmd);
++		p1_last_usb_progress = READ_SYSREG(CNTVCT_EL0);
+ 	}
+ }
+ 
+@@ -4164,7 +4054,7 @@ efi_main(efi_handle image, efi_system_table *st)
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
+-	persist_logs = PLAT == &platform_redwood;
++	print("P1 RAM: XNUP, no recovery, no block writes\n");
+ 
+ 	install_exception_hook();
+ 	if (PLAT == &platform_raphael) {
+@@ -4181,15 +4071,8 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	}
+ 	wdt_arm();
+ 
+-    int diagnostic_usb=usb_start();
+-    if (recovery_load()) {
+-        screen_quiet=1;
+-        run_kernel(0,0);
+-    }
+-    if (diagnostic_usb) usb_command_loop();
+-    reboot();
+-    return 0;
+-
++	/* Only an explicitly supplied XNUP can start the kernel or the USB console.
++	 * Do not consume a recovery request or look up a bundle on the phone. */
+ 	int have_payload = parse_payload(&pi, 0);
+ 	if (have_payload && pi.usb_mode && usb_start()) {
+ 		flush_log();

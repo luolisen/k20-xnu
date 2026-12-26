@@ -1,0 +1,212 @@
+--- a/kernel/bsd/dev/hakios.ipa.c
++++ b/kernel/bsd/dev/hakios.ipa.c
+@@ -147,6 +147,8 @@
+ 	}
+ 	d->virt = virt;
+ 	d->phys = kvtophys(virt);
++	if (!d->phys || d->phys >= (1ull<<36) || (d->phys & (PAGE_SIZE-1)) ||
++	    kvtophys(virt + PAGE_SIZE-1) != d->phys + PAGE_SIZE-1) return false;
+ 	FlushPoC_DcacheRegion(virt, PAGE_SIZE);
+ 	return true;
+ }
+@@ -216,6 +218,7 @@
+ #define AGGR_LIMIT_KB           12              /* the IPA closes a receive buffer once this much is in it (a page holds another 4 KB packet) */
+ #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
+ 
++#include "p1-ring.h"
+ static bool prepared, ready, trace;
+ extern void hakios_tl(const char *, ...) __printflike(1,2);
+ static uint32_t mem_offset;                     /* the local memory's offset within the IPA's shared memory */
+@@ -329,6 +332,9 @@
+ {
+ 	uint32_t e = ch->ring_id, c = ch->id, value;
+ 
++	if (!p1_dma_ring_memory(ch) || channel_state(ch)!=CH_STATE_NOT_ALLOCATED ||
++	    event_ring_state(ch)!=EV_STATE_NOT_ALLOCATED || ch->started || ch->next || ch->done || ch->events || ch->errors)
++		return false;
+ 	if (!gsi_command(ch, true, GSI_EVT_ALLOCATE, EV_STATE_ALLOCATED)) {
+ 		return false;
+ 	}
+@@ -340,6 +346,8 @@
+ 	for (unsigned n = 9; n <= 13; n++) {
+ 		gsi_wr(EV_CNTXT(e, n), 0);              /* no MSI, no read pointer updates */
+ 	}
++	if (gsi_rd(EV_CNTXT(e,2))!=(uint32_t)ch->event_ring.phys ||
++	    gsi_rd(EV_CNTXT(e,3))!=(uint32_t)(ch->event_ring.phys>>32)) return false;
+ 	/* "the last processed event": the ring's last entry, as nothing has been processed */
+ 	/* gsi_prime_evt_ring: high dword must precede the first low write. */
+ 	gsi_wr(EV_DOORBELL(e)+4, (uint32_t)(ch->event_ring.phys >> 32));
+@@ -360,7 +368,9 @@
+ 	gsi_wr(CH_SCRATCH(c, 1), (2 * ELEMENT_SIZE) << 16);
+ 	gsi_wr(CH_SCRATCH(c, 2), 0);
+ 	gsi_wr(CH_SCRATCH(c, 3), gsi_rd(CH_SCRATCH(c, 3)) & 0xffff);
+-	return true;
++	return gsi_rd(CH_CNTXT(c,2))==(uint32_t)ch->tre_ring.phys &&
++	    gsi_rd(CH_CNTXT(c,3))==(uint32_t)(ch->tre_ring.phys>>32) &&
++	    event_ring_state(ch)==EV_STATE_ALLOCATED && channel_state(ch)==CH_STATE_ALLOCATED;
+ }
+ 
+ /* As Linux's ipa_endpoint_program() for IPA 4.1, with no checksum offload and no status. */
+@@ -442,21 +452,37 @@
+ static unsigned
+ channel_events(struct channel *ch, void (*each)(struct channel *, const struct event *, void *), void *context)
+ {
+-	uint32_t wp = gsi_rd(EV_CNTXT(ch->ring_id, 4)), base = (uint32_t)ch->event_ring.phys, index;
+-	unsigned n = 0;
+-
+-	if (wp < base || wp >= base + ch->slots * ELEMENT_SIZE || (wp-base)%ELEMENT_SIZE) {
+-		if (ch->errors++ == 0) {
+-			((void)0);
+-		}
++	uint32_t id=ch->ring_id,index=0;
++	unsigned n=0;
++	if (!ch->started || ch->errors || !each) return 0;
++	/* A page-aligned ring cannot cross a 32-bit boundary. The high
++	 * word must be stable and must belong to this DMA page. */
++	uint32_t hi=gsi_rd(EV_CNTXT(id,5)),lo=gsi_rd(EV_CNTXT(id,4));
++	if (hi!=gsi_rd(EV_CNTXT(id,5)) ||
++	    !p1_ring_index(ch->event_ring.phys,ch->slots,((uint64_t)hi<<32)|lo,&index)) {
++		ch->errors++;
++		hakios_tl("p1ring: invalid event pointer ch=%u ring=%u\n",ch->id,id);
+ 		return 0;
+ 	}
+-	index = (wp - base) / ELEMENT_SIZE;
+-	while (ch->events % ch->slots != index) {
+-		struct event *e = (struct event *)(ch->event_ring.virt + (ch->events % ch->slots) * ELEMENT_SIZE);
+-
+-		dma_sync((vm_offset_t)e, sizeof(*e));
+-		each(ch, e, context);
++	uint32_t count=(index-(ch->events%ch->slots))&(ch->slots-1);
++	if (count>ch->next-ch->done || ch->next-ch->done>=ch->slots) {
++		ch->errors++;
++		return 0;
++	}
++	while (n<count && !ch->errors) {
++		struct event *e=(struct event *)(ch->event_ring.virt+(ch->events%ch->slots)*ELEMENT_SIZE);
++		struct event local;
++		uint32_t slot=0;
++		dma_sync((vm_offset_t)e,sizeof(*e));
++		memcpy(&local,e,sizeof(local));
++		if (!p1_expected_completion(ch,&local,&slot)) {
++			hakios_tl("p1ring: rejected ch=%u id=%u code=%u type=%u bytes=%u\n",
++			    ch->id,local.chid,local.code,local.type,local.len);
++			ch->errors++;
++			break;
++		}
++		each(ch,&local,context);
++		if (ch->errors) break;
+ 		ch->events++;
+ 		n++;
+ 	}
+@@ -488,11 +514,13 @@
+ {
+ 	struct command_done *waiting = context;
+ 
+-	if (e->xfer == waiting->tre) {
+-		waiting->done = true;
+-		waiting->code = e->code;
+-	}
+-	command.done++;
++	if (e->xfer != waiting->tre || waiting->done) {
++		ch->errors++;
++		return;
++	}
++	waiting->done = true;
++	waiting->code = e->code;
++	ch->done++;
+ }
+ 
+ #include "p1-gsi.inc"
+@@ -504,7 +532,8 @@
+ 	uint32_t slot = command.next % command.slots;
+ 	struct command_done waiting = { .tre = command.tre_ring.phys + slot * ELEMENT_SIZE };
+ 
+-	if (size > command.buffer_size || command.next - command.done >= command.slots - 1) {
++	if (!payload || !size || !command.started || command.errors ||
++	    size > command.buffer_size || command.next - command.done >= command.slots - 1) {
+ 		return false;
+ 	}
+ 	memcpy((void *)slot_virt(&command, slot), payload, size);
+@@ -512,13 +541,13 @@
+ 	tre_fill(&command, command.next, slot_phys(&command, slot), opcode, TRE_TYPE_COMMAND | TRE_IEOT);
+ 	command.next++;
+ 	channel_doorbell(&command);
+-	for (unsigned us = 0; us < 200000 && !waiting.done; us += 200) {
++	for (unsigned us = 0; us < 200000 && !waiting.done && !command.errors; us += 200) {
+ 		channel_events(&command, command_event, &waiting);
+ 		if (!waiting.done) {
+ 			delay_for_interval(200, NSEC_PER_USEC);
+ 		}
+ 	}
+-	if (!waiting.done) {
++	if (!waiting.done || command.errors) {
+ 		((void)0);
+ 		gsi_error(what);
+ 		return false;
+@@ -613,26 +642,10 @@
+ receive_event(struct channel *ch, const struct event *e, void *context)
+ {
+ 	struct receive_context *rc = context;
+-	uint32_t slot = (uint32_t)((e->xfer - ch->tre_ring.phys) / ELEMENT_SIZE), length = e->len;
+-	const uint8_t *buffer;
+-
+-	if (slot >= ch->slots || e->xfer < ch->tre_ring.phys) {
+-		if (ch->errors++ < 4) {
+-			((void)0);
+-		}
+-		return;
+-	}
+-	/* receives complete in order; ch->done is the next expected slot, ch->next the next to post (slots-1 ahead) */
+-	if (slot != ch->done % ch->slots) {
+-		if (ch->errors++ < 4) {
+-			((void)0);
+-		}
+-	}
++	uint32_t slot=0,length=e->len;
++	if (!p1_expected_completion(ch,e,&slot)) {ch->errors++;return;}
+ 	ch->done++;
+-	buffer = (const uint8_t *)slot_virt(ch, slot);
+-	if (length > ch->buffer_size) {
+-		length = ch->buffer_size;
+-	}
++	const uint8_t *buffer=(const uint8_t *)slot_virt(ch,slot);
+ 	dma_sync((vm_offset_t)buffer, length);
+ 	ch->bytes += length;
+ 	if (trace) {
+@@ -668,11 +681,8 @@
+ static void
+ transmit_event(struct channel *ch, const struct event *e, __unused void *context)
+ {
+-	uint32_t slot = (uint32_t)((e->xfer - ch->tre_ring.phys) / ELEMENT_SIZE);
+-
+-	if (slot != ch->done % ch->slots && ch->errors++ < 4) {
+-		((void)0);
+-	}
++	uint32_t slot=0;
++	if (!p1_expected_completion(ch,e,&slot)) {ch->errors++;return;}
+ 	ch->done++;
+ }
+ 
+@@ -683,12 +693,12 @@
+ 	uint32_t slot;
+ 	uint8_t *buffer;
+ 
+-	if (!ready || length == 0 || length + 4 > ch->buffer_size) {
++	if (!ready || !packet || length == 0 || ch->buffer_size<4 || length > ch->buffer_size-4) {
+ 		return false;
+ 	}
+ 	lck_mtx_lock(&ipa_lock);
+ 	channel_events(ch, transmit_event, NULL);
+-	if (ch->next - ch->done >= ch->slots - 1) {     /* one slot always left free: write==read means empty */
++	if (!ready || !ch->started || ch->errors || ch->next - ch->done >= ch->slots - 1) {     /* one slot always left free: write==read means empty */
+ 		ch->dropped++;
+ 		lck_mtx_unlock(&ipa_lock);
+ 		return false;
+@@ -722,6 +732,7 @@
+ 		return 0;
+ 	}
+ 	lck_mtx_lock(&ipa_lock);
++	if (!prepared) {lck_mtx_unlock(&ipa_lock);return 0;}
+ 	if(modem_rx.started)channel_events(&modem_rx, receive_event, &rc);
+ 	if(lan_rx.started)channel_events(&lan_rx, receive_event, &rc);
+ 	if(modem_tx.started)channel_events(&modem_tx, transmit_event, NULL);

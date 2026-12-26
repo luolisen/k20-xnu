@@ -1,0 +1,138 @@
+--- a/kernel/bsd/dev/raphael_touch.c
++++ b/kernel/bsd/dev/raphael_touch.c
+@@ -6,6 +6,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <os/atomic_private.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -68,6 +69,8 @@
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
+ } st;
+ static int touch_sleep_chan;
++static uint32_t touch_stop_requested, touch_stopped;
++void raphael_touch_stop(void);
+ 
+ static uint32_t
+ touch_rd(vm_offset_t base, uint32_t off)
+@@ -98,6 +101,23 @@
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+ 	touch_wait_until(deadline);
++}
++
++/* Normal shutdown still has schedulable threads. Finish the I2C frame
++ * and drop contacts before the master core receives its stop IPI. The
++ * interrupt-side fallback below only uses the bounded loader log. */
++void
++raphael_touch_stop(void)
++{
++    if (!st.started || os_atomic_load(&touch_stopped,acquire)) return;
++    os_atomic_store(&touch_stop_requested,1,release);
++    uint64_t end;
++    clock_interval_to_deadline(250,NSEC_PER_MSEC,&end);
++    while (!os_atomic_load(&touch_stopped,acquire) && mach_absolute_time()<end) {
++        touch_wait(1);
++    }
++    hakios_tl("raphael-touch: poller stopped=%u before CPU shutdown\n",
++        os_atomic_load(&touch_stopped,acquire));
+ }
+ 
+ static bool
+@@ -188,7 +208,7 @@
+ 	}
+ 	if (!done || !touch_wait_clear(st.se, SE_STATUS, 1u)) {
+ 		st.dead = true;
+-		printf("raphael-touch: abort failed status=%#x irq=%#x; stopping\n",
++		hakios_tl("raphael-touch: abort failed status=%#x irq=%#x; stopping\n",
+ 		    touch_rd(st.se, SE_STATUS), touch_rd(st.se, SE_IRQ));
+ 	}
+ 	/* Bound drain even if the hardware reports an impossible FIFO count. */
+@@ -198,7 +218,7 @@
+ 	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+ 	if (touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) {
+ 		st.dead = true;
+-		printf("raphael-touch: TX FIFO not empty after abort; stopping\n");
++		hakios_tl("raphael-touch: TX FIFO not empty after abort; stopping\n");
+ 	}
+ }
+ 
+@@ -212,7 +232,7 @@
+ 		(void)touch_rd(st.se, SE_RX);
+ 		drained++;
+ 	}
+-	if (drained) printf("raphael-touch: drained %u stale RX FIFO words\n", drained);
++	if (drained) hakios_tl("raphael-touch: drained %u stale RX FIFO words\n", drained);
+ 	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+ 	return !(touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) &&
+ 	       !(touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu);
+@@ -226,7 +246,7 @@
+ 	hakios_tl("raphael-touch: reports=%u downs=%u ups=%u peak=%u errors=%u\n",
+ 	    st.reports, st.downs, st.ups, st.max_fingers, st.report_errors);
+ 	if (touch_rd(st.se, SE_STATUS) & 1u) touch_abort();
+-	if (!touch_idle_fifo()) printf("raphael-touch: FIFO not idle on return\n");
++	if (!touch_idle_fifo()) hakios_tl("raphael-touch: FIFO not idle on return\n");
+ 	st.dead = true;
+ }
+ 
+@@ -587,7 +607,7 @@
+ 	hakios_tl("raphael-touch: GT9886 ready, 1080x2340\n");
+ 	clock_interval_to_deadline(1, NSEC_PER_SEC, &esd_deadline);
+ 	/* shortcut: 8 ms includes I2C time; add IRQ/suspend with power management. */
+-	while (!st.dead) {
++	while (!st.dead && !os_atomic_load(&touch_stop_requested,acquire)) {
+ 		clock_interval_to_deadline(8, NSEC_PER_MSEC, &deadline);
+ 		err = touch_normandy();
+ 		if (err) {
+@@ -611,6 +631,7 @@
+ 	touch_report(0, st.x, st.y);
+ out:
+ 	if (awake && !st.dead) (void)touch_normandy_write(0x30f0, 0xcc);
++    os_atomic_store(&touch_stopped,1,release);
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -627,6 +648,7 @@
+ 	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	} else {
++		os_atomic_store(&touch_stopped,1,release);
+ 		hakios_tl("raphael-touch: cannot create polling thread\n");
+ 	}
+ }
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -66,6 +66,7 @@
+ extern void hakios_var_save_on_return(void);   /* bsd/dev/hakios.ufs.c: the data volume into the flash */
+ extern void raphael_display_quiesce(void);
+ extern void raphael_touch_quiesce(void);
++extern void raphael_touch_stop(void);
+ void loader_checkpoint(uint64_t n);
+ 
+ /* Also referenced from the early exception vector in start.s. */
+@@ -485,6 +486,7 @@
+ 	}
+ 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
+ 	if (!as_panic) {
++		raphael_touch_stop();
+ 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+ 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+ 		hakios_raphael_front_stop();
+@@ -539,6 +541,7 @@
+     loader_live.stop=0;
+     printf("loader: persistent stop requests orderly XNU shutdown (sync/unmount enabled)\n");
+     if (!strcmp(volume,"md2") || !strcmp(volume,"ufs_darwin_data")) {
++        raphael_touch_stop();
+         hakios_raphael_front_stop();
+         hakios_wifi_stop();
+         hakios_adsp_stop();
+@@ -560,6 +563,7 @@
+ 		for (const char *c = banner; *c; c++) {
+ 			loader_log_putc(*c);
+ 		}
++		raphael_touch_stop();
+ 		hakios_var_save_on_return();
+ 		hakios_adreno_stop();
+ 		hakios_raphael_front_stop();

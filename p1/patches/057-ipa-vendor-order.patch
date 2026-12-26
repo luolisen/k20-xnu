@@ -1,0 +1,42 @@
+--- a/kernel/bsd/dev/hakios.ipa.c
++++ b/kernel/bsd/dev/hakios.ipa.c
+@@ -378,7 +378,15 @@
+     if ((reg&3u) || reg>=IPA_REGS_SIZE || i>=48u) return false;
+     for (unsigned n=0;n<i;n++) if (p1_registers.saved[n].reg==reg) return false;
+     uint32_t old=ipa_rd(reg);
+-    if (old==~0u) return false;
++    if (old==~0u) {
++        /* ipahal_reg_i.h gives METADATA_MASK all 32 bits. All ones
++         * is a valid mask; require two stable reads and live geometry. */
++        bool valid=(reg==ENDP_INIT_HDR_METADATA_MASK(lan_rx.endpoint) ||
++            reg==ENDP_INIT_HDR_METADATA_MASK(modem_rx.endpoint)) &&
++            ipa_rd(IPA_SHARED_MEM_SIZE)==0x500u && ipa_rd(reg)==old;
++        hakios_tl("p1data: full-width offset=%#x mask=%u\n",reg,valid);
++        if (!valid) return false;
++    }
+     p1_registers.saved[i].reg=reg;
+     p1_registers.saved[i].old=old;
+     p1_registers.count=i+1u;
+@@ -626,16 +634,16 @@
+ 		t[2 + n] = table.phys;
+ 	}
+ 	dma_sync(table.virt, (2 + ROUTE_ENTRIES) * 8);
++	headers.hdr_table_addr = zero.phys;
++	headers.flags = 0x140 | (mem_offset + 0x688) << 12;
++	headers.reserved = 0;
++	if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
++		return false;
++	}
+ 	if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
+ 	    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x588, 0x608) ||
+ 	    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x288, 0x308) ||
+ 	    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x388, 0x408)) {
+-		return false;
+-	}
+-	headers.hdr_table_addr = zero.phys;
+-	headers.flags = 0x140 | (mem_offset + 0x688) << 12;
+-	headers.reserved = 0;
+-	if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
+ 		return false;
+ 	}
+ 	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x1111);      /* the hashed tables' caches, flushed */

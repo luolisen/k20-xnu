@@ -1,0 +1,24 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -324,7 +324,7 @@
+  * our item its own and never said "up" --, and qcom,smem-id of qcom,lpass@3700000).
+  */
+ #include "p1-slpi-layout.h"
+-static bool p1_sensor_edge,p1_rpc_enabled;
++static bool p1_sensor_edge,p1_rpc_enabled,p1_files_enabled;
+ static volatile bool p1_slpi_cancel;
+ static vm_offset_t p1_slpi_apcs;
+ static uint32_t p1_slpi_lookup(uint32_t,uint32_t *);
+@@ -3442,9 +3442,10 @@
+ 
+ 	uint32_t survey = 0;
+ 	if (PE_parse_boot_argn("p1_slpi", &survey, sizeof(survey))) {
+-		p1_sensor_edge = (survey>=2 && survey<=4) && p1_slpi_allowed();
++		p1_sensor_edge = (survey>=2 && survey<=5) && p1_slpi_allowed();
+ 		p1_ssc.enabled = survey>=3 && p1_sensor_edge;
+-		p1_rpc_enabled = survey==4 && p1_sensor_edge;
++		p1_rpc_enabled = survey>=4 && p1_sensor_edge;
++		p1_files_enabled = survey==5 && p1_sensor_edge;
+ 		p1_slpi_survey_start();
+ 		return;
+ 	}

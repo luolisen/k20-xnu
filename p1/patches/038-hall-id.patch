@@ -1,0 +1,90 @@
+--- a/kernel/bsd/dev/hakios.battery.c
++++ b/kernel/bsd/dev/hakios.battery.c
+@@ -8,6 +8,7 @@
+  * Charger limits and JEITA protection therefore remain firmware-owned.
+  */
+ #include <kern/clock.h>
++#include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+@@ -172,12 +173,20 @@
+ #include "hakios.raphael-charge-control.h"
+ #include "hakios.raphael-cp-probe.h"
+ 
++/* Shared SE4: the CP observer and the AKM09970 are on the same pins. */
++static LCK_GRP_DECLARE(p1_se4_grp, "raphael-se4");
++static LCK_MTX_DECLARE(p1_se4_lock, &p1_se4_grp);
++void hakios_p1_se4_enter(void) { lck_mtx_lock(&p1_se4_lock); }
++void hakios_p1_se4_leave(void) { lck_mtx_unlock(&p1_se4_lock); }
++
+ static void
+ battery_thread(__unused void *parameter, __unused wait_result_t result)
+ {
+ 	rc_probe();
+ 	cm_probe();
++	hakios_p1_se4_enter();
+ 	raphael_cp_probe_readonly();
++	hakios_p1_se4_leave();
+ 	for (unsigned tick = 0;; tick++) {
+ 		if (tick % 10 == 0) battery_poll();
+ 		cm_poll();
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4232,6 +4232,7 @@
+ #include "hakios.raphael-probe.h"
+ #include "hakios.raphael-clocks.h"
+ #include "hakios.raphael-i2c.h"
++#include "p1-hall.inc"
+ #include "hakios.raphael-id-probe.h"
+ #include "hakios.raphael-sensor.h"
+ #include "hakios.raphael-config-probe.h"
+@@ -4263,8 +4264,10 @@
+ 	if (hakios_is_raphael()) {
+ 		if (level == 5) {
+ 			uint32_t hall = 0;
+-			if (PE_parse_boot_argn("cam_hall", &hall, sizeof(hall)) && hall == 1)
+-				p1_hall_inspect();
++			if (PE_parse_boot_argn("cam_hall", &hall, sizeof(hall)) && hall) {
++				if (hall == 1) p1_hall_inspect();
++				else if (!p1_hall_probe(hall)) return;
++			}
+ 			uint32_t front_probe = 0;
+ 			if (PE_parse_boot_argn("cam_front_probe", &front_probe, sizeof(front_probe)) && front_probe) {
+ 				bool clean = raphael_camera_front_probe(front_probe == 2 ? raphael_front_configuration_probe : NULL, NULL, NULL);
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1224,6 +1224,33 @@
+ 	return ok;
+ }
+ 
++/* Exclusive SE4 owner only. XOB enable is the only legal ldoc8 command.
++ * A failed enable may have reached hardware. Preserve rollback ownership. */
++bool
++hakios_p1_hall_vote(bool on)
++{
++    static bool owed;
++    if (!hakios_is_raphael()) return false;
++    lck_mtx_lock(&rpmh_lock);
++    const struct cmd_db_entry *e = rpmh_resource("ldoc8", 0);
++    uint32_t raw = 0, v = 0;
++    bool ok = e && ((e->address >> 16) & 15) == 4 && !(e->address & 0xff) && rsc.base;
++    if (on) {
++        ok = ok && !owed && raphael_rpmh_read_locked(e->address + 4, &raw) &&
++            raphael_rpmh_decode_vrm(raw, 1, &v) && v == 0;
++        if (ok) owed = true;
++    } else if (!owed) {
++        lck_mtx_unlock(&rpmh_lock);
++        return true;
++    }
++    if (ok) ok = raphael_rpmh_write_locked(e->address + 4, on ? 1 : 0) &&
++        raphael_rpmh_read_locked(e->address + 4, &raw) &&
++        raphael_rpmh_decode_vrm(raw, 1, &v) && v == (uint32_t)on;
++    if (ok && !on) owed = false;
++    lck_mtx_unlock(&rpmh_lock);
++    return ok;
++}
++
+ #include "hakios.raphael-clock-votes.h"
+ 
+ static void

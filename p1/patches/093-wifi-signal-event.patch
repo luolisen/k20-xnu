@@ -1,0 +1,110 @@
+--- a/kernel/bsd/dev/hakios.apple80211.c
++++ b/kernel/bsd/dev/hakios.apple80211.c
+@@ -41,6 +41,7 @@
+ #include <sys/hakios.input.h>
+ #include <sys/hakios.net.h>
+ #include <sys/hakios.sta.h>
++#include "p1-rssi.h"
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
+ 
+@@ -606,7 +607,7 @@
+ 
+ /* ---- events -------------------------------------------------------------------------------------------- */
+ 
+-static void
++static int
+ post(uint32_t code, const void *data, uint32_t length)
+ {
+ 	struct kev_msg message = { .vendor_code = KEV_VENDOR_APPLE, .kev_class = KEV_IEEE80211_CLASS, .kev_subclass = 1,
+@@ -620,7 +621,42 @@
+ 		message.dv[1].data_length = length;
+ 		message.dv[1].data_ptr = __DECONST(void *, data);
+ 	}
+-	kev_post_msg(&message);
++	return code == P1_RSSI_EVENT ? kev_post_msg_nowait(&message) : kev_post_msg(&message);
++}
++
++/* Link boundaries invalidate an in-flight reading. No STA or firmware
++ * call runs with the event mutex held. A failed send is retried on the
++ * next en0 poll, and an unchanged measurement produces no more events. */
++static struct p1_rssi_session p1_signal;
++static LCK_MTX_DECLARE(p1_signal_lock, &apple80211_lock_group);
++
++void
++hakios_apple80211_signal(uint64_t tx, uint64_t rx)
++{
++	struct p1_rssi_message msg;
++	struct hakios_sta_state *state;
++	uint64_t epoch;
++	int result = 0;
++	bool send;
++
++	lck_mtx_lock(&p1_signal_lock);
++	epoch = p1_signal.epoch;
++	send = p1_signal.active;
++	lck_mtx_unlock(&p1_signal_lock);
++	if (!send) return;
++	state = kalloc_data(sizeof(*state), Z_NOWAIT | Z_ZERO);
++	if (!state) return;
++	hakios_sta_state(state);
++	lck_mtx_lock(&p1_signal_lock);
++	send = p1_rssi_prepare(&p1_signal, epoch, state->phase == HAKIOS_STA_JOINED,
++	    state->bss.rssi, tx, rx, &msg);
++	if (send) {
++		result = post(P1_RSSI_EVENT, &msg, sizeof(msg));
++		if (!result) p1_signal.last = msg.dbm;
++	}
++	lck_mtx_unlock(&p1_signal_lock);
++	kfree_data(state, sizeof(*state));
++	if (send) hakios_tl("P1wifi: rssi event=%u dbm=%d status=%d\n", P1_RSSI_EVENT, msg.dbm, result);
+ }
+ 
+ /* What the station side says has happened (bsd/dev/hakios.sta.c calls this, on its thread or the station's). */
+@@ -652,6 +688,11 @@
+ 		post(EVENT_ASSOC_DONE, NULL, 0);
+ 		break;
+ 	case HAKIOS_STA_LINK: {
++		uint64_t epoch;
++		lck_mtx_lock(&p1_signal_lock);
++		p1_rssi_link(&p1_signal, false);
++		epoch = p1_signal.epoch;
++		lck_mtx_unlock(&p1_signal_lock);
+ 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
+ 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
+ 		struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+@@ -665,6 +706,11 @@
+ 		post(EVENT_SSID_CHANGED, NULL, 0);
+ 		post(EVENT_BSSID_CHANGED, NULL, 0);
+ 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
++		if (status == 1) {
++			lck_mtx_lock(&p1_signal_lock);
++			if (p1_signal.epoch == epoch) p1_signal.active = true;
++			lck_mtx_unlock(&p1_signal_lock);
++		}
+ 		break;
+ 	}
+ 	}
+--- a/kernel/bsd/dev/hakios.net.c
++++ b/kernel/bsd/dev/hakios.net.c
+@@ -348,6 +348,10 @@
+ 
+ 	for (unsigned tick = 1;; tick++) {
+ 		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
++		/* On the existing en0 worker, never in a receive callback. */
++		if (tick % 256 == 0 && !n->unit && n->link->wireless && n->up && hakios_is_raphael()) {
++			hakios_apple80211_signal(n->count.sent, n->count.received);
++		}
+ 		/* about once a minute, if anything has moved since */
+ 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
+ 		if (p1_wifi_detail && !n->unit && n->link->wireless && tick % 512 == 0 && total != detailed) {
+--- a/kernel/bsd/sys/hakios.net.h
++++ b/kernel/bsd/sys/hakios.net.h
+@@ -61,6 +61,7 @@
+ void hakios_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
+ /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: hakios.apple80211.c */
+ errno_t hakios_apple80211_ioctl(u_long command, void *data);
++void hakios_apple80211_signal(uint64_t tx, uint64_t rx);
+ void hakios_virtio_net_init(void);     /* boot-arg virtio_net=1: QEMU's virtio network device */
+ #endif /* KERNEL */
+ 

@@ -1,0 +1,139 @@
+--- a/kernel/bsd/dev/hakios.lx.c
++++ b/kernel/bsd/dev/hakios.lx.c
+@@ -282,7 +282,8 @@
+ 		}
+ 		frame = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */
+ 		lck_mtx_unlock(&lx_queue_lock);
+-		lx_transmit(frame->bytes, frame->length);
++		int error = lx_transmit(frame->bytes, frame->length);
++		lx_os_net_tx_event(error ? LX_TX_ERROR : LX_TX_SUBMITTED);
+ 		lck_mtx_lock(&lx_queue_lock);
+ 		lx_queue_out++;
+ 		lck_mtx_unlock(&lx_queue_lock);
+--- a/kernel/bsd/dev/hakios.net.c
++++ b/kernel/bsd/dev/hakios.net.c
+@@ -31,6 +31,7 @@
+ #include <sys/kpi_mbuf.h>
+ #include <sys/proc.h>
+ #include <sys/hakios.net.h>
++#include <sys/hakios.lx.h>
+ #include <sys/hakios.input.h>
+ #include "p1-packet.h"
+ #include <sys/sockio.h>
+@@ -56,12 +57,50 @@
+ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+ static uint32_t p1_wifi_detail;
+ static uint32_t p1_counts[2][P1_PACKET_KINDS];
++static uint32_t p1_air[LX_TX_EVENTS];
++enum p1_extra_kind { P1_UNICAST, P1_GROUP, P1_DNS4, P1_DNS6, P1_TCP4, P1_TCP6, P1_NS, P1_NA, P1_EXTRA };
++static uint32_t p1_extra[2][P1_EXTRA];
++
++void
++lx_os_net_tx_event(enum lx_os_tx_event event)
++{
++	if (p1_wifi_detail && (unsigned)event < LX_TX_EVENTS)
++		__atomic_fetch_add(&p1_air[event], 1u, __ATOMIC_RELAXED);
++}
++
++static void
++p1_air_totals(void)
++{
++	uint32_t v[LX_TX_EVENTS];
++	for (unsigned i = 0; i < LX_TX_EVENTS; ++i)
++		v[i] = __atomic_load_n(&p1_air[i], __ATOMIC_RELAXED);
++	hakios_tl("P1air: submit=%u error=%u ack=%u unack=%u untracked=%u free=%u\n",
++	    v[LX_TX_SUBMITTED], v[LX_TX_ERROR], v[LX_TX_ACK], v[LX_TX_UNACK], v[LX_TX_UNTRACKED], v[LX_TX_FREED]);
++	for (unsigned d = 0; d < 2; ++d) {
++		uint32_t e[P1_EXTRA];
++		for (unsigned i = 0; i < P1_EXTRA; ++i)
++			e[i] = __atomic_load_n(&p1_extra[d][i], __ATOMIC_RELAXED);
++		hakios_tl("P1net: rx=%u unicast=%u group=%u dns4=%u dns6=%u tcp4=%u tcp6=%u ns=%u na=%u\n",
++		    d, e[P1_UNICAST], e[P1_GROUP], e[P1_DNS4], e[P1_DNS6], e[P1_TCP4], e[P1_TCP6], e[P1_NS], e[P1_NA]);
++	}
++}
+ 
+ static inline void
+ p1_account(unsigned incoming, const uint8_t *f, size_t have, size_t length)
+ {
+ 	enum p1_packet_kind k = p1_packet_class(f, have, length);
+ 	__atomic_fetch_add(&p1_counts[incoming][k], 1u, __ATOMIC_RELAXED);
++	if (have < 14 || have > length) return;
++	uint32_t *e = p1_extra[incoming];
++	__atomic_fetch_add(&e[f[0] & 1 ? P1_GROUP : P1_UNICAST], 1u, __ATOMIC_RELAXED);
++	bool v6 = p1_u16(f + 12) == 0x86dd;
++	if (k == P1_DNS) __atomic_fetch_add(&e[v6 ? P1_DNS6 : P1_DNS4], 1u, __ATOMIC_RELAXED);
++	if (k == (incoming ? P1_HTTPS_SYNACK : P1_HTTPS_SYN))
++		__atomic_fetch_add(&e[v6 ? P1_TCP6 : P1_TCP4], 1u, __ATOMIC_RELAXED);
++	if (k == P1_NDP && have >= 55) {
++		if (f[54] == 135) __atomic_fetch_add(&e[P1_NS], 1u, __ATOMIC_RELAXED);
++		if (f[54] == 136) __atomic_fetch_add(&e[P1_NA], 1u, __ATOMIC_RELAXED);
++	}
+ }
+ 
+ static void
+@@ -356,6 +395,7 @@
+ 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
+ 		if (p1_wifi_detail && !n->unit && n->link->wireless && tick % 512 == 0 && total != detailed) {
+ 			detailed = total;
++			p1_air_totals();
+ 			p1_totals(0);
+ 			p1_totals(1);
+ 			hakios_tl("P1ip: up=%u sent=%llu received=%llu dropped=%llu/%llu\n", n->up, n->count.sent,
+--- a/kernel/bsd/sys/hakios.lx.h
++++ b/kernel/bsd/sys/hakios.lx.h
+@@ -67,6 +67,12 @@
+  */
+ int	 lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *passphrase, unsigned *passphrase_length);
+ 
++/* Only aggregate outcomes from the Ethernet data path. The reporting call
++ * must not sleep, take locks, read packet memory or print from a callback. */
++enum lx_os_tx_event { LX_TX_SUBMITTED, LX_TX_ERROR, LX_TX_ACK, LX_TX_UNACK,
++    LX_TX_UNTRACKED, LX_TX_FREED, LX_TX_EVENTS };
++void     lx_os_net_tx_event(enum lx_os_tx_event event);
++
+ /* ---- frames: the radio as what carries the machine's network interface ---- */
+ void	 lx_os_net_attach(const unsigned char *address);	/* there is a radio, and this is its address */
+ void	 lx_os_net_link(int up);				/* frames can pass now (a network is joined) / no longer */
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -529,9 +529,24 @@
+ {
+ }
+ 
++/* ath10k txrx.c reports NOACK and DISCARD without TX_STAT_ACK. Never
++ * interpret either one as proof the peer received a frame. No frame bytes
++ * are consulted. Standard management frames are not Ethernet submissions. */
++static void
++p1_tx_status(struct sk_buff *skb, bool dropped)
++{
++	if (skb == NULL) return;
++	unsigned flags = IEEE80211_SKB_CB(skb)->flags;
++	if (!(flags & IEEE80211_TX_CTL_HW_80211_ENCAP)) return;
++	lx_os_net_tx_event(dropped ? LX_TX_FREED :
++	    flags & IEEE80211_TX_CTL_NO_ACK ? LX_TX_UNTRACKED :
++	    flags & IEEE80211_TX_STAT_ACK ? LX_TX_ACK : LX_TX_UNACK);
++}
++
+ void
+ linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
+ {
++	p1_tx_status(skb, false);
+ 	dev_kfree_skb_any(skb);
+ }
+ 
+@@ -539,6 +554,7 @@
+ linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)
+ {
+ 	if (status->skb != NULL) {
++		p1_tx_status(status->skb, false);
+ 		dev_kfree_skb_any(status->skb);
+ 	}
+ }
+@@ -546,6 +562,7 @@
+ void
+ linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)
+ {
++	p1_tx_status(skb, true);
+ 	dev_kfree_skb_any(skb);
+ }
+ 

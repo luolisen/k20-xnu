@@ -1,0 +1,126 @@
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -98,6 +98,8 @@
+ 	unsigned heard_count, heard_lost;
+ 	struct lx_heard heard[HEARD_MOST];
+ 	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
++	uint8_t want_bssid[ETH_ALEN];         /* zero means any AP of this name */
++	bool selecting;                       /* RX may update target only while true, under lx_os_lock */
+ 	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
+ 	struct lx_target target;		/* ... and the best of it */
+ 
+@@ -753,7 +755,8 @@
+ 	const uint8_t *elements = frame + 36, *name = element(elements, length - 36, 0);
+ 
+ 	lx_os_lock();
+-	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
++	if (radio->selecting && name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
++	    (is_zero_ether_addr(radio->want_bssid) || memcmp(radio->want_bssid, frame + 16, ETH_ALEN) == 0) &&
+ 	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
+ 	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL) {
+ 		radio->target.found = true;
+@@ -1357,8 +1360,10 @@
+ 	if (what != NULL && what->dwell_ms != 0) {
+ 		request->req.duration = what->dwell_ms;
+ 	}
++	lx_os_lock();
+ 	radio->scan = 1;
+ 	radio->frames = radio->others = radio->heard_count = radio->heard_lost = 0;
++	lx_os_unlock();
+ 	began = lx_os_nanoseconds();
+ 	mutex_lock(&hw->wiphy->mtx);
+ 	ret = radio->ops->hw_scan(hw, radio->vif, request);
+@@ -2061,6 +2066,55 @@
+ 	}
+ }
+ 
++/* station operations are serialized. Keep the last scan and live RX under
++ * the same lock. After selection, no later beacon can change the channel,
++ * AP address or capability elements used by the join in progress. */
++static int
++station_select(struct lx_radio *radio, const struct hakios_sta_join *what, unsigned generation)
++{
++	const uint8_t *name = what->ssid;
++	unsigned name_length = what->ssid_length;
++	struct lx_target *target = &radio->target;
++	unsigned scans = 0;
++	lx_os_lock();
++	memcpy(radio->want, name, name_length);
++	radio->want_length = (uint8_t)name_length;
++	memcpy(radio->want_bssid, what->bssid, ETH_ALEN);
++	bzero(target, sizeof(*target));
++	for (unsigned i = 0; i < radio->heard_count; i++) {
++		const struct lx_heard *network = &radio->heard[i];
++
++		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
++		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
++		    (!target->found || network->signal > target->signal)) {
++			target->found = true;
++			memcpy(target->address, network->sender, ETH_ALEN);
++			target->frequency = network->frequency;
++			target->interval = network->interval;
++			target->capability = network->capability;
++			target->signal = network->signal;
++			target->elements_length = network->elements_length;
++			memcpy(target->elements, network->elements, network->elements_length);
++		}
++	}
++	while (!target->found && scans < 3 && !radio_restarting(radio) && generation == radio->restart_generation) {
++		radio->selecting = true;
++		lx_os_unlock();
++		station_scan(radio, name, name_length, false, NULL);
++		lx_os_lock();
++		radio->selecting = false;
++		scans++;
++	}
++	bool stale = radio_restarting(radio) || generation != radio->restart_generation;
++	bool found = !stale && target->found;
++	if (stale) bzero(target, sizeof(*target));
++	lx_os_unlock();
++	if (radio->p1_trace)
++		lx_tell("P1pick: fixed=%u scans=%u found=%u stale=%u\n",
++		    (unsigned)!is_zero_ether_addr(what->bssid), scans, (unsigned)found, (unsigned)stale);
++	return (stale ? ECONNRESET : 0);
++}
++
+ /*
+  * Join the network of that name with that passphrase, in the order mac80211 goes through
+  * (net/mac80211/mlme.c of Linux: ieee80211_mgd_auth(), ieee80211_mgd_assoc(), and what the
+@@ -2102,36 +2156,12 @@
+ 	INIT_WORK(&radio->ba_work, ba_handle);
+ 	radio->ba_asked = 0;
+ 	bzero(radio->ba, sizeof(radio->ba));
+-	memcpy(radio->want, name, name_length);
+-	radio->want_length = (uint8_t)name_length;
+-	bzero(target, sizeof(*target));
+ 	if ((ret = station_up(radio)) != 0) {
+ 		return (ret);
+ 	}
+ 	unsigned generation = radio->restart_generation;
+ 	vif = radio->vif;
+-	lx_os_lock();
+-	for (unsigned i = 0; i < radio->heard_count; i++) {
+-		const struct lx_heard *network = &radio->heard[i];
+-
+-		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
+-		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
+-		    (!target->found || network->signal > target->signal)) {
+-			target->found = true;
+-			memcpy(target->address, network->sender, ETH_ALEN);
+-			target->frequency = network->frequency;
+-			target->interval = network->interval;
+-			target->capability = network->capability;
+-			target->signal = network->signal;
+-			target->elements_length = network->elements_length;
+-			memcpy(target->elements, network->elements, network->elements_length);
+-		}
+-	}
+-	lx_os_unlock();
+-	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
+-		station_scan(radio, name, name_length, false, NULL);
+-		if (radio_restarting(radio)) { error = ECONNRESET; goto out; }
+-	}
++	if ((error = station_select(radio, what, generation)) != 0) goto out;
+ 	if (!target->found) {
+ 		lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD (a name of %u bytes), in three scans\n", name_length);
+ 		return (ENOENT);

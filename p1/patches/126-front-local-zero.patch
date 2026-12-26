@@ -1,0 +1,10 @@
+--- a/kernel/bsd/dev/hakios.raphael-front-preview.h
++++ b/kernel/bsd/dev/hakios.raphael-front-preview.h
+@@ -39,6 +39,7 @@
+         if (!PE_parse_boot_argn("cam_front_session", &enabled, sizeof(enabled)) || enabled != 1)
+             return ENODEV;
+         if (!rear_session_drain_locked()) return EIO;
++        say("p1front: reference=local factory-nearest=0\n");
+         ok = front_session_init() && raphael_motor_init() && raphael_motor_move(true);
+         if (ok) front_stop_requested=false;
+         else rear_stop_requested=false;

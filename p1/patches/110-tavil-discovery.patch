@@ -1,0 +1,11 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -3319,7 +3319,7 @@
+ 	if (hakios_is_raphael()) {
+ 		aoss.size=0x1000;
+ 		uint32_t level = 0;
+-		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 4)
++		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 5)
+ 			p1_slim_mode = level;
+ 	}
+ 	if (last_step == 0) {

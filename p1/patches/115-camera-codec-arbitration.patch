@@ -1,0 +1,33 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2406,6 +2406,7 @@
+ #include "p1-slim.inc"
+ 
+ extern bool hakios_raphael_codec_supply(unsigned, uint32_t [6]);
++extern bool hakios_raphael_tavil_window(unsigned *);
+ extern bool hakios_raphael_camera_rpmh_read(const char *, unsigned, uint32_t *);
+ static void
+ p1_codec_supply_observe(void)
+@@ -3307,6 +3308,11 @@
+ 	if (step == STEPS && dsp_started) {
+ 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+ 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
++		if (p1_slim_mode == 7 && hakios_is_raphael()) {
++			unsigned polls=0;
++			bool idle=hakios_raphael_tavil_window(&polls);
++			tell("P1share: window=%u polls=%u\n",(unsigned)idle,polls);
++		}
+ 		if (p1_slim_mode >= 6 && hakios_is_raphael()) p1_codec_supply_observe();
+ 		p1_slim_probe();
+ 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1096,7 +1096,7 @@
+ 	if (!hakios_is_raphael() || !PE_parse_boot_argn("cam", &cam, sizeof(cam)) ||
+ 	    (cam != 3 && cam != 4 && cam != 5 && cam != 6 && cam != 7 && cam != 8 && cam != 9 && cam != 10)) return false;
+ 	lck_mtx_lock(&rpmh_lock);
+-	bool ok = !raphael_camera_power.active && !raphael_rpmh_faulted && !p1_codec_rail.held && !p1_codec_rail.dirty;
++	bool ok = p1_camera_wait_for_codec() && !raphael_camera_power.active;
+ 	for (unsigned rail = 0; rail < 4 && ok; rail++) {
+ 		const struct cmd_db_entry *entry = rpmh_resource(raphael_power_rails[rail].name, 0);
+ 		ok = entry && ((entry->address >> 16) & 0xf) == 4 && !(entry->address & 0xff);

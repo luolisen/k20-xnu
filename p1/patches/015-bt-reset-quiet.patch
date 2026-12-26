@@ -1,0 +1,53 @@
+diff --git a/kernel/bsd/dev/hakios.raphael-bt.c b/kernel/bsd/dev/hakios.raphael-bt.c
+index adb64e5..38225d3 100644
+--- a/kernel/bsd/dev/hakios.raphael-bt.c
++++ b/kernel/bsd/dev/hakios.raphael-bt.c
+@@ -1400,6 +1400,9 @@ bt_h4_find(const uint8_t *bytes, uint32_t count, uint32_t *off, uint32_t *len)
+ 		if (i + 3 > count) {
+ 			return false;
+ 		}
++		/* Event code zero is reserved. The tail of unsolicited data can
++		 * contain 04 00 ff and otherwise consume a valid Command Complete. */
++		if (bytes[i + 1] == 0) continue;
+ 		total = 3u + bytes[i + 2];
+ 		if (i + total > count) {
+ 			return false;
+@@ -1505,6 +1508,30 @@ bt_h4_xfer(const uint8_t *command, uint32_t count, uint16_t want_opcode, uint32_
+ 	return true;
+ }
+ 
++/* The patched WCN3990 can emit a burst of unsolicited diagnostics after
++ * reset. Do not start a new request in the middle of that stream. There is
++ * no outstanding command while waiting here. Keep the bytes private. */
++static bool
++bt_reset_quiet(void)
++{
++    uint8_t discard[128];
++    unsigned quiet = 0, occupied = 0;
++    for (unsigned i = 0; i < 100; ++i) {
++        if (bt_rx(discard, sizeof(discard), 5000)) {
++            quiet = 0;
++            ++occupied;
++        } else {
++            ++quiet;
++        }
++        if (i >= 9 && quiet >= 4) {
++            printf("raphael-bt: P1 reset quiet intervals=%u busy=%u\n", i + 1, occupied);
++            return true;
++        }
++    }
++    printf("raphael-bt: P1 no quiet window after reset\n");
++    return false;
++}
++
+ /* The bytes skipped before the event, when there are any. */
+ static void
+ bt_h4_skipped(const char *what, const struct bt_h4 *h4)
+@@ -2549,6 +2576,7 @@ bt_step8(void)
+ 		return false;
+ 	}
+ 	hci_reset_ok = true;
++	if (!bt_reset_quiet()) return false;
+ 
+ 	if (!bt_h4_xfer(version, sizeof(version), 0x1001, 500, &h4, true)) {
+ 		printf("raphael-bt: step 8: Read_Local_Version was not sent\n");

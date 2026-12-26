@@ -1,0 +1,9 @@
+#!/bin/bash
+# Translate only the signing modes used by the project's own programs.
+set -euo pipefail
+if [[ ${1:-} == -Cadhoc ]]; then shift; fi
+[[ $# == 2 && $1 == -S* && -f $2 ]] || { echo 'unsupported signing arguments' >&2; exit 2; }
+opts=(--force --sign - --timestamp=none)
+if [[ -n ${1#-S} ]]; then opts+=(--entitlements "${1#-S}"); fi
+/usr/bin/codesign "${opts[@]}" "$2"
+/usr/bin/codesign --verify --strict "$2"

@@ -1,0 +1,95 @@
+--- a/components/cellular/test-ipa-qmi.c
++++ b/components/cellular/test-ipa-qmi.c
+@@ -66,8 +66,9 @@
+   publish_fault=lookup_fault=setup_fault=start_fault=0;ripa.hardware=true;clock_us=1;mode=6;wan=allow;
+ }
+ static void reset(void) {
+-  fresh(1);assert(ripa_qmi_start());ripa_data_tick();assert(ripa_qmi.published);
++  fresh(1);assert(ripa_qmi_start());ripa_data_tick();assert(!ripa_qmi.published);
+   ripa_client_server(NULL,true,0x31,1,2,0,200);
++  gsi_ready=false;ripa_data_tick();assert(ripa_qmi.published && !ripa_qmi.init_sent);gsi_ready=true;
+ }
+ static void completion(unsigned val,unsigned size,unsigned tag) {
+   uint8_t p[]={0,4,0,0x35,0,3+size,0,tag,size,0,val,0};
+@@ -122,13 +123,14 @@
+   fresh(0);mode=5;assert(ripa_qmi_start() && !opens && !ripa_qmi.started);
+   fresh(0);lookup_fault=1;assert(!ripa_qmi_start() && !ripa_qmi.started && closes==2 && !locked);
+   fresh(0);qrtr_peer_known=false;assert(ripa_qmi_start());ripa_data_tick();assert(!ripa_qmi.published);
+-  qrtr_peer_known=true;publish_fault=1;ripa_data_tick();assert(!ripa_qmi.published);
+-  publish_fault=0;clock_us+=250000;ripa_data_tick();assert(ripa_qmi.published);
++  qrtr_peer_known=true;ripa_data_tick();assert(!ripa_qmi.published);
+   ripa_client_server(NULL,true,0x31,1,2,99,200);
+   ripa_client_server(NULL,true,0x31,1,1,0,200);
+   ripa_client_server(NULL,true,0x31,1,2,0,0);assert(!ripa_qmi.remote);
+   ripa_client_server(NULL,true,0x31,1,2,0,200);
+-  registration(1);ripa_data_tick();assert(ripa_qmi.init_sent && !ripa_qmi.complete_sent && last_port==200);
++  publish_fault=1;ripa_data_tick();assert(!ripa_qmi.published && !setups);
++  publish_fault=0;clock_us+=250000;gsi_ready=false;ripa_data_tick();assert(ripa_qmi.published);
++  gsi_ready=true;registration(1);ripa_data_tick();assert(ripa_qmi.init_sent && !ripa_qmi.complete_sent && last_port==200);
+   assert(last_size==154 && last_packet[3]==0x21 && !qmi_field(last_packet,last_size,0x18,&(size_t){0}));
+   answer(1,0,0);ripa_data_tick();assert(ripa_qmi.complete_sent && last_port==300 && !ripa_qmi.uc_ready);
+   assert(last_packet[0]==4 && last_packet[3]==0x22 && last_size==14);
+--- a/kernel/bsd/dev/hakios.raphael-ipa-qmi.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-qmi.h
+@@ -39,7 +39,9 @@
+ {
+     uint8_t p[]={2,(uint8_t)transaction,(uint8_t)(transaction>>8),(uint8_t)message,(uint8_t)(message>>8),
+         7,0,2,4,0,(uint8_t)(error!=0),0,(uint8_t)error,(uint8_t)(error>>8)};
+-    return qrtr_send(ripa_qmi.host,node,port,p,sizeof p);
++    int rc=qrtr_send(ripa_qmi.host,node,port,p,sizeof p);
++    if(rc)hakios_tl("p1qmi: reply failed msg=%u rc=%d\n",message,rc);
++    return rc;
+ }
+ /* Packed sizes/offsets from pinned Xiaomi QMI encoder; see qmi-wire-layout.json.
+  * Raw rule bytes remain private in RAM, not printed to screen or host log. */
+@@ -118,17 +120,26 @@
+ static void ripa_host_receive(__unused void *context,uint32_t node,uint32_t port,const void *data,size_t length)
+ {
+     const uint8_t *p=data;
+-    if(!ripa_qmi.started || !ripa_qmi.published || ripa_qmi.data_failed || !qrtr_peer_known ||
+-       node!=qrtr_peer || !port || port>=QRTR_CONTROL || !ripa_qmi_valid(p,length) || p[0]!=0)return;
++    if(!ripa_qmi.started || ripa_qmi.data_failed)return;
++    if(!ripa_qmi.published || !qrtr_peer_known || node!=qrtr_peer || !port || port>=QRTR_CONTROL ||
++       !ripa_qmi_valid(p,length) || p[0]!=0) {
++        hakios_tl("p1qmi: invalid host request published=%u peer=%u port_valid=%u bytes=%u\n",
++            ripa_qmi.published,qrtr_peer_known && node==qrtr_peer,port && port<QRTR_CONTROL,(unsigned)length);
++        return;
++    }
+     uint16_t transaction=raphael_ipa_u16(p+1),message=raphael_ipa_u16(p+3);
+     size_t n=0;
++    hakios_tl("p1qmi: request msg=%u bytes=%u\n",message,(unsigned)length);
+     if(message==0x20) {
+         /* All three register fields are optional u8 flags in MiCode.
+          * cache only the port whose registration was acknowledged. */
+         bool interest=true,explicit_request=false;
+         for(size_t at=7;at<length;) {
+             uint8_t tag=p[at];size_t size=raphael_ipa_u16(p+at+1);
+-            if(tag<0x10 || (tag<=0x12 && (size!=1 || p[at+3]>1)))return;
++            if(tag<0x10 || (tag<=0x12 && (size!=1 || p[at+3]>1))){
++                hakios_tl("p1qmi: invalid registration tag=%u length=%u\n",tag,(unsigned)size);
++                return;
++            }
+             if(tag==0x10){explicit_request=true;interest=p[at+3]==1;}
+             at+=3+size;
+         }
+@@ -238,7 +249,10 @@
+             ripa_qmi.registered,ripa_qmi.init_accepted,ripa_qmi.complete_sent,ripa_qmi.uc_ready,ripa_qmi.data_started);
+         ripa_qmi.next_report=now+10000000;
+     }
+-    if(!qrtr_peer_known || now<ripa_qmi.next_retry)return;
++    /* On the same cold profile the modem acknowledged 0x21 and sent
++     * 0x35 but never registered on trial 64. Advertise to a peer that
++     * has already announced service 49. Do not infer a registration. */
++    if(!qrtr_peer_known || !ripa_qmi.remote || now<ripa_qmi.next_retry)return;
+     if(!ripa_qmi.published) {
+         struct qrtr_control publish={.command=QRTR_NEW_SERVER,.words={0x31,0x101,QRTR_US,ripa_qmi.host->number}};
+         if(qrtr_out_packet(QRTR_NEW_SERVER,QRTR_CONTROL,qrtr_peer,QRTR_CONTROL,&publish,sizeof publish)) {
+@@ -247,7 +261,7 @@
+         ripa_qmi.published=true;
+         hakios_tl("p1qmi: published service=49 version=1 instance=1\n");
+     }
+-    if(!ripa_qmi.remote || !ripa_data_gsi_ready())return;
++    if(!ripa_data_gsi_ready())return;
+     if(!ripa_qmi.prepare_tried) {
+         ripa_qmi.prepare_tried=true;
+         ripa_qmi.prepared=hakios_ipa_data_setup();

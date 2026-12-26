@@ -1,0 +1,96 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -423,6 +423,16 @@
+ 
+ #define HELD    3               /* the moving pictures kept from the pool after they are given (see deliver) */
+ 
++#ifdef P1_CAMERA_LATENCY
++/* Only worker() writes these under the stream lock. Capture runs on
++ * another thread and overlaps the previous render, so it is a separate
++ * observation, never charged a second time in the callback interval. */
++struct callback_phase {
++    uint64_t loop, read, taken, measured, controlled, metadata, locking, locked;
++    uint64_t capture_start, capture_end;
++};
++#endif
++
+ struct output {
+ 	const char *    name;
+ 	CFDictionaryRef config;                 /* from VideoOutputConfigurations */
+@@ -434,6 +444,10 @@
+ 	uint64_t        rate_frames, rate_first, rate_last; /* actual successful output callbacks */
+     unsigned        gap_100, gap_250;
+     double          gap_max;
++#ifdef P1_CAMERA_LATENCY
++    struct callback_phase phase;
++    uint64_t previous_refused, previous_sequence;
++#endif
+ 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
+ 	unsigned        held_next;
+ 	bool            said_pool;
+@@ -1164,6 +1178,37 @@
+ #include "camera-inspect.inc"
+ #endif
+ 
++#ifdef P1_CAMERA_LATENCY
++static inline double
++phase_us(uint64_t a, uint64_t b)
++{
++    return camera_interval_ms(a,b)*1000;
++}
++
++/* One line per first or long callback. The first duration is measured
++ * from this worker iteration, not from the camera open request. */
++static void
++log_callback(struct output *out, uint64_t seq, uint64_t pool, uint64_t got,
++    uint64_t began, uint64_t prepared, uint64_t rendered, uint64_t callback, uint64_t end)
++{
++    const struct callback_phase *p=&out->phase;
++    uint64_t origin=out->rate_frames ? out->rate_last : p->loop;
++    say("P1cb: n=%llu seq=%llu step=%llu refusals=%llu us=%.0f span=%.0f cap=%.0f queued=%.0f "
++        "parts=%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f",
++        (unsigned long long)out->rate_frames+1, (unsigned long long)seq,
++        (unsigned long long)(out->rate_frames ? seq-out->previous_sequence : 0),
++        (unsigned long long)(out->rate_frames ? out->refused-out->previous_refused : 0),
++        phase_us(0,end), phase_us(origin,end), phase_us(p->capture_start,p->capture_end),
++        phase_us(p->capture_end,p->taken),
++        phase_us(origin,p->loop), phase_us(p->loop,p->read), phase_us(p->read,p->taken),
++        phase_us(p->taken,p->measured), phase_us(p->measured,p->controlled),
++        phase_us(p->controlled,p->metadata), phase_us(p->metadata,p->locking),
++        phase_us(p->locking,p->locked), phase_us(p->locked,pool), phase_us(pool,got),
++        phase_us(got,began), phase_us(began,prepared), phase_us(prepared,rendered),
++        phase_us(rendered,callback), phase_us(callback,end));
++}
++#endif
++
+ static void
+ deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+     CFDictionaryRef metadata)
+@@ -1255,6 +1300,14 @@
+             out->gap_100 += gap >= 100;
+             out->gap_250 += gap >= 250;
+         }
++#ifdef P1_CAMERA_LATENCY
++        if (out == &s->out[0]) {
++            if (!out->rate_frames || camera_interval_ms(out->rate_last,delivered_at) >= 100)
++                log_callback(out,f->sequence,pool_begin,pool_end,began,prepared,rendered,callback_begin,delivered_at);
++            out->previous_sequence=f->sequence;
++            out->previous_refused=out->refused;
++        }
++#endif
+         out->rate_last = delivered_at;
+ 		if (out->rate_frames++ == 0) out->rate_first = out->rate_last;
+ #ifdef P1_CAMERA_GESTURES
+@@ -1980,6 +2033,12 @@
+ 			if (still && s->stills_wanted == 0) {
+ 				continue;
+ 			}
++#ifdef P1_CAMERA_LATENCY
++            if (i==0) out->phase=(struct callback_phase){
++                loop_begin,read_begin,read_end,measured,controlled,metadata_done,lock_begin,lock_acquired,
++                capture_begin,prefetched ? capture_end : read_end
++            };
++#endif
+ 			deliver(s, out, &isp, f, raw, metadata);
+ 			if (still) {
+ 				s->stills_wanted--;

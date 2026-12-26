@@ -1,0 +1,12 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2476,6 +2476,9 @@
+ #include "p1-pcm.inc"
+ #include "p1-slim.inc"
+ #include "p1-ssc-client.inc"
++#ifdef P1_SENSOR_INSTANCE
++#include "p1-light-kernel.inc"
++#endif
+ #include "p1-srpc-client.inc"
+ 
+ extern bool hakios_raphael_codec_supply(unsigned, uint32_t [6]);

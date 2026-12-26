@@ -1,0 +1,36 @@
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -488,11 +488,23 @@
+     float32x4_t blend;
+     uint32_t start;
+ };
++/* Keep the tested photo preview independent of the 20F66 video port.
++ * Both grids are even, four-lane aligned and smaller than the RAW cell
++ * grid. Other sizes retain their original scalar sampling. */
++static inline bool
++p1_vector_size(uint32_t width, uint32_t height)
++{
++#ifdef P1_VIDEO_NEON
++    if (width == 1920 && height == 1080) return true;
++#endif
++    return width == 1504 && height == 1128;
++}
++
+ static struct p1_gather *
+ p1_prepare_gather(const struct isp *isp, const struct isp_preview_lsc *m, const struct hakios_camera_frame *f)
+ {
+     if (f->sensor!=1 || f->width!=4000 || f->height!=3000 || f->stride!=5008 ||
+-        m->width!=1504 || m->height!=1128 || f->bayer>3) return NULL;
++        !p1_vector_size(m->width,m->height) || f->bayer>3) return NULL;
+     uint32_t x0,y0,cw,ch;
+     crop(isp,f,m->width,m->height,&x0,&y0,&cw,&ch);
+     if (cw==m->width && ch==m->height) return NULL;
+@@ -689,7 +701,7 @@
+ 		float gains[3] = { 1, 1, 1 };
+ 
+ #if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
+-        if (map && map->gather && map->gather_bayer==f->bayer && isp->lsc.on && width==1504 && height==1128 &&
++        if (map && map->gather && map->gather_bayer==f->bayer && isp->lsc.on && p1_vector_size(width,height) &&
+             f->sensor==1 && f->width==4000 && f->height==3000 && f->stride==5008) {
+             p1_render_neon(map,&p,top,f->stride,iy,ly,isp->turned,rgb);
+             return;

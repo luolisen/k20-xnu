@@ -1,0 +1,121 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4261,6 +4261,7 @@
+ #include "hakios.raphael-front-shot.h"
+ #include "hakios.raphael-preview.h"
+ #include "p1-travel.inc"
++#include "p1-front-preview.inc"
+ 
+ void
+ hakios_camera_init(void)
+--- a/kernel/bsd/dev/hakios.raphael-front-preview.h
++++ b/kernel/bsd/dev/hakios.raphael-front-preview.h
+@@ -26,6 +26,7 @@
+         if (!rear_session_drain_locked()) return EIO;
+         ok = front_session_init() && raphael_motor_init() && raphael_motor_move(true);
+         if (ok) front_stop_requested=false;
++        else rear_stop_requested=false;
+     }
+     else {
+         if (!front_session_drain_locked()) return EIO;
+@@ -71,14 +72,13 @@
+ raphael_front_close(void)
+ {
+     lck_mtx_lock(&raphael_preview_lock);
+-    if (!rear_session_drain_locked()) {
+-        raphael_motor_emergency_stop(); lck_mtx_unlock(&raphael_preview_lock); return;
+-    }
+-    if (!front_session_drain_locked()) {
+-        raphael_motor_emergency_stop(); lck_mtx_unlock(&raphael_preview_lock); return;
+-    }
+-    bool ok = true;
+-    if (raphael_motor.up) ok = raphael_motor_move(false);
++    bool rear_done=rear_session_drain_locked();
++    bool front_done=front_session_drain_locked();
++    bool ok=rear_done && front_done;
++    /* Drain waits include copies. A failed worker still needs its mechanical
++     * return once sensor teardown has completed. */
++    if (raphael_motor.up && !front_active) ok=raphael_motor_move(false) && ok;
++    if (!rear_done || !front_done) raphael_preview_fault=true;
+     if (raphael_motor.dirty) ok = raphael_motor_restore() && ok;
+     raphael_selected_sensor = 1;
+     if (!ok) raphael_motor_emergency_stop();
+--- a/kernel/bsd/dev/hakios.raphael-front-session.h
++++ b/kernel/bsd/dev/hakios.raphael-front-session.h
+@@ -123,7 +123,7 @@
+ {
+     for (;;) {
+         lck_mtx_lock(&raphael_preview_lock);
+-        while (!front_exit && !raphael_preview_fault && !(front_wanted && ios_open && raphael_selected_sensor==2 && !front_copying)) {
++        while (!front_exit && !raphael_preview_fault && !(front_wanted && ios_open && raphael_selected_sensor==2 && !front_stop_requested && !front_copying)) {
+             struct timespec ts={0,100*NSEC_PER_MSEC};
+             (void)msleep(&front_wanted,&raphael_preview_lock,PZERO,"front-idle",&ts);
+         }
+@@ -165,12 +165,13 @@
+ front_session_drain_locked(void)
+ {
+     front_stop_requested=true; front_wanted=false; wakeup(&front_wanted); wakeup(&front_queue);
+-    for (unsigned i=0; front_active && i<50; i++) {
++    for (unsigned i=0; (front_active || front_reading || front_copying) && i<50; i++) {
+         struct timespec ts={0,100*NSEC_PER_MSEC};
+         (void)msleep(&front_active,&raphael_preview_lock,PZERO,"front-drain",&ts);
+     }
+-    say("raphael-front: persistent drain=%u\n",!front_active);
+-    return !front_active;
++    bool done=!front_active && !front_reading && !front_copying;
++    say("raphael-front: persistent drain=%u\n",done);
++    return done;
+ }
+ 
+ /* Enter and return with preview_lock held; reader pins a READY slot. */
+@@ -221,6 +222,7 @@
+     lck_mtx_lock(&raphael_preview_lock);
+     if (slot>=0) { raphael_queue_release(&front_queue,(unsigned)slot); if (!error) front_delivered++; }
+     front_reading=front_copying=false; front_last_read=ios_ms();
++    if (front_stop_requested) wakeup(&front_active);
+     if (!error && (front_delivered<=3 || front_delivered%100==0))
+         say("raphael-front: persistent read=%llu sequence=%llu total=%llu ms gain=%u lines=%u\n",front_delivered,f.sequence,ios_ms()-began,f.gain,f.exposure_lines);
+     return error;
+--- a/kernel/bsd/dev/hakios.raphael-motor.h
++++ b/kernel/bsd/dev/hakios.raphael-motor.h
+@@ -217,12 +217,5 @@
+     return restored;
+ }
+ 
+-/* No open-loop travel in any P1 path. Use the separately guarded diagnostic
+- * for the first short stroke. Reject the old shot/session boot arguments. */
+-static bool
+-raphael_motor_move(bool up)
+-{
+-    (void)up;
+-    raphael_motor_emergency_stop();
+-    return false;
+-}
++/* Defined after the Hall, OEM waveform and preview drivers. */
++static bool raphael_motor_move(bool up);
+--- a/kernel/bsd/dev/hakios.raphael-rear-session.h
++++ b/kernel/bsd/dev/hakios.raphael-rear-session.h
+@@ -374,6 +374,7 @@
+     }
+     raphael_session_reading = raphael_session_copying = false; raphael_session_last_read = ios_ms();
+     if (raphael_session_wanted) wakeup(&raphael_session_wanted);
++    if (rear_stop_requested) wakeup(&raphael_session_active);
+     uint64_t delivered = raphael_session_delivered;
+     lck_mtx_unlock(&raphael_preview_lock);
+     if (!error && (delivered <= 3 || delivered % 100 == 0)) {
+@@ -426,10 +427,11 @@
+ {
+     rear_stop_requested=true; raphael_session_wanted=false;
+     wakeup(&raphael_session_wanted); wakeup(&raphael_session_queue);
+-    for (unsigned i=0; raphael_session_active && i<50; i++) {
++    for (unsigned i=0; (raphael_session_active || raphael_session_reading || raphael_session_copying) && i<50; i++) {
+         struct timespec ts={0,100*NSEC_PER_MSEC};
+         (void)msleep(&raphael_session_active,&raphael_preview_lock,PZERO,"rear-drain",&ts);
+     }
+-    say("raphael-camera: rear switch drain=%u\n",!raphael_session_active);
+-    return !raphael_session_active;
+-}
++    bool done=!raphael_session_active && !raphael_session_reading && !raphael_session_copying;
++    say("raphael-camera: rear switch drain=%u\n",done);
++    return done;
++}

@@ -1,0 +1,10 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4234,6 +4234,7 @@
+ #include "hakios.raphael-i2c.h"
+ #include "p1-nfc.inc"
+ #include "p1-nci.inc"
++#include "p1-nq-power.inc"
+ #include "p1-hall.inc"
+ #include "hakios.raphael-id-probe.h"
+ #include "hakios.raphael-sensor.h"

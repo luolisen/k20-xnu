@@ -1,0 +1,41 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -79,6 +79,8 @@
+ #include <vm/memory_types.h>
+ #include <sys/systm.h>
+ #include <sys/conf.h>
++#include <sys/kauth.h>
++#include <sys/sysctl.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <sys/hakios.audio.h>
+@@ -4233,6 +4235,29 @@
+ #include "hakios.raphael-clocks.h"
+ #include "hakios.raphael-i2c.h"
+ #include "p1-nfc.inc"
++#include "p1-nci-state.h"
++/* Only mode 4 publishes one completed boot transaction. Readers see no
++ * address, card bytes, bus access or writable controls. */
++static struct p1_nci_state p1_nci_result;
++static unsigned p1_nci_ready;
++static void
++p1_nci_publish(const struct p1_nci_state *result)
++{
++    unsigned expected=0;
++    if (!__atomic_compare_exchange_n(&p1_nci_ready,&expected,1,false,
++        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
++    p1_nci_result=*result;
++    __atomic_store_n(&p1_nci_ready,2,__ATOMIC_RELEASE);
++}
++static int p1_nci_status SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp,arg1,arg2)
++    if (req->newptr!=USER_ADDR_NULL || kauth_cred_getuid(kauth_cred_get())!=0) return EPERM;
++    if (__atomic_load_n(&p1_nci_ready,__ATOMIC_ACQUIRE)!=2) return ENXIO;
++    return SYSCTL_OUT(req,&p1_nci_result,sizeof(p1_nci_result));
++}
++SYSCTL_PROC(_kern,OID_AUTO,p1_nci_state,CTLTYPE_STRUCT|CTLFLAG_RD|CTLFLAG_LOCKED,
++    NULL,0,p1_nci_status,"S,p1_nci_state","Raphael NCI RAM initialization and RF shutdown result");
+ #include "p1-nci.inc"
+ #include "p1-nq-power.inc"
+ #include "p1-nq-poll.inc"

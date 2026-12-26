@@ -1,0 +1,109 @@
+--- a/kernel/bsd/dev/hakios.ufs.c
++++ b/kernel/bsd/dev/hakios.ufs.c
+@@ -160,6 +160,7 @@
+ static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
+ static int ufs_bmajor = -1, ufs_cmajor = -1;
+ static bool ufs_ready, ufs_dead;
++static bool p1_radio_only;
+ static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
+ static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
+ static uint64_t ufs_small, ufs_medium, ufs_large; /* requests of <= 4 KB, <= 64 KB, more */
+@@ -1314,6 +1315,32 @@
+ 	return ufs_read(part, offset, dst, len);
+ }
+ 
++/* Captured on this board, 4096-byte LBAs. No slot aliases, no whole LUN,
++ * no arbitrary ranges. Android GPT, UEFI partition survey and the recovery
++ * capture give identical names, start LBAs, block counts and allocation sizes. */
++int hakios_ufs_radio_copy(unsigned index, uint8_t *dst, uint32_t bytes);
++int
++hakios_ufs_radio_copy(unsigned index, uint8_t *dst, uint32_t bytes)
++{
++	static const struct { const char *name; uint32_t start, blocks; } spec[] = {
++		{ "modemst1", 1024, 2048 }, { "modemst2", 3072, 2048 },
++		{ "fsg", 12288, 2048 }, { "fsc", 6, 64 }
++	};
++	if (!p1_radio_only || !ufs_ready || !ufs_page || ufs_dead || !dst ||
++	    index >= sizeof(spec)/sizeof(spec[0]) || ufs_page->write_part_plus_one ||
++	    ufs_buffer_size < 4096 || bytes != spec[index].blocks * 4096u) return EINVAL;
++	uint32_t match = BLOCK_MAX_PARTS;
++	for (uint32_t i = 0; i < ufs_parts; i++) {
++		volatile struct loader_block_part *entry = &ufs_page->part[i];
++		if (strncmp((const char *)entry->name, spec[index].name, sizeof(entry->name))) continue;
++		if (match != BLOCK_MAX_PARTS || entry->flags || entry->block_size != 4096 ||
++		    entry->start_lba != spec[index].start || entry->blocks != spec[index].blocks) return EINVAL;
++		match = i;
++	}
++	if (match == BLOCK_MAX_PARTS) return ENOENT;
++	return ufs_read_mailbox(match, 0, dst, bytes);
++}
++
+ /* Read-only geometry from the loader's existing immutable partition table.
+  * len=0 only obtains metadata: no UFS transfer, scan, or write is performed.
+  */
+@@ -1751,6 +1778,14 @@
+ 	    (buffer_pa & (UFS_PAGE - 1)));
+ 	ufs_seq = ufs_page->answer.answered;      /* a loader that served an earlier kernel counts on from there */
+ 
++	/* A radio-only RAM boot exposes no UFS devices to userland. The four
++	 * private files are copied into kernel memory by a bounded read below. */
++	if (hakios_is_raphael() && PE_parse_boot_argn("p1_rmtfs", &check, sizeof(check)) && check == 1) {
++		if (!ufs_parts || !ufs_buffer_size || ufs_page->write_part_plus_one) return;
++		p1_radio_only = ufs_ready = true;
++		printf("ufs: radio-only mailbox ready, no device nodes or write target\n");
++		return;
++	}
+ 	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
+ 	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
+ 	if (ufs_cmajor < 0) {
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -4106,6 +4106,8 @@
+ 	reply[5] = (uint8_t)(reply_size - 7);
+ 	qrtr_send(rmtfs.port, node, port, reply, reply_size);
+ }
++
++extern int hakios_ufs_radio_copy(unsigned index, uint8_t *dst, uint32_t bytes);
+ 
+ static bool
+ mpss_storage_prepare(void)
+@@ -4116,13 +4118,35 @@
+ 	vm_offset_t cached = ((vm_offset_t)pool + PAGE_MASK) & ~PAGE_MASK;
+ 	cached += PAGE_SIZE;
+ 
++	uint32_t local = 0;
++	(void)PE_parse_boot_argn("p1_rmtfs", &local, sizeof(local));
++	if (local > 1 || rmtfs.granted) return false;
+ 	for (unsigned i = 0; i < 4; i++) {
+-		uint64_t size = 0;
+-		const uint8_t *data = image_file(files[i], &size);
+ 		uint32_t expected = i == 3 ? 0x40000 : 0x800000;
+-		if (!data || size != expected || !(rmtfs.files[i].data = kalloc_data(size, Z_WAITOK))) return false;
+-		memcpy(rmtfs.files[i].data, data, size); rmtfs.files[i].size = (uint32_t)size;
++		if (rmtfs.files[i].data) {
++			if (rmtfs.files[i].size != expected) return false;
++			rmtfs.files[i].open = false;
++			continue;
++		}
++		uint8_t *copy = kalloc_data(expected, Z_WAITOK | Z_ZERO);
++		if (!copy) return false;
++		if (local) {
++			int status = hakios_ufs_radio_copy(i, copy, expected);
++			if (status) {
++				printf("wifi: read-only RMTFS snapshot %u failed, status %d\n", i, status);
++				bzero(copy, expected); kfree_data(copy, expected);
++				return false;
++			}
++		} else {
++			uint64_t size = 0;
++			const uint8_t *data = image_file(files[i], &size);
++			if (!data || size != expected) { kfree_data(copy, expected); return false; }
++			memcpy(copy, data, size);
++		}
++		rmtfs.files[i].data = copy;
++		rmtfs.files[i].size = expected;
+ 	}
++	if (local) printf("wifi: RMTFS four private UFS snapshots in RAM, no file export or writeback\n");
+ 	/* The loader owns the static RAM image; this plain file reserves DMA pages below 4 GiB without borrowing firmware RAM. */
+ 	if (!pool || pool_bytes < RMTFS_BYTES + 3 * PAGE_SIZE || cached < (vm_offset_t)pool ||
+ 	    cached - (vm_offset_t)pool > pool_bytes - RMTFS_BYTES - PAGE_SIZE) return false;

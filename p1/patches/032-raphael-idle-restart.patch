@@ -1,0 +1,49 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -3855,10 +3855,46 @@
+ #include "computer-link-loader.inc"
+ #include "computer-link-native.inc"
+ 
++/* MiCode 663db50e drivers/power/reset/msm-poweroff.c, checked against
++ * both DTs, the Raphael configuration map, and the NS_DEVICE mapping.
++ * This one-word request is never issued by a boot path or on a timer. */
++#define P1_RESTART_ADDRESS (0x146bf000ULL + 0x65cULL)
++#define P1_BOOTLOADER_REASON 0x77665500U
++static int
++p1_restart_command(const char *cmd, int busy)
++{
++    int query=str_eq(cmd,"getvar:p1-restart");
++    if (!query && !str_eq(cmd,"oem p1-fastboot")) return 0;
++    if (PLAT!=&platform_raphael || busy || !(str_eq(last_result,"idle") ||
++        starts_with(last_result,"not-started ") || starts_with(last_result,"returned "))) {
++        fb_reply("FAIL","idle Raphael loader required");return 1;
++    }
++    volatile uint32_t *at=(volatile uint32_t *)(uintptr_t)P1_RESTART_ADDRESS;
++    uint32_t old=*at;
++    const char *state=old==0 ? "clear" : old==0x77665501U ? "normal" :
++        old==P1_BOOTLOADER_REASON ? "bootloader" : "occupied";
++    if (query) { fb_reply("OKAY",state);return 1; }
++    if (str_eq(state,"occupied") || *at!=old) {
++        fb_reply("FAIL","restart word in use");return 1;
++    }
++    *at=P1_BOOTLOADER_REASON;
++    __asm__ volatile("dsb sy" ::: "memory");
++    if (*at!=P1_BOOTLOADER_REASON) {
++        fb_reply("FAIL","bootloader reason did not latch");return 1;
++    }
++    fb_reply("OKAY","");
++    BS->stall(200000);
++    ST->rt->reset_system(1 /* EfiResetWarm via ArmPsciResetSystemLib */,0,0,NULL);
++    *at=old;
++    __asm__ volatile("dsb sy" ::: "memory");
++    return 1;
++}
++
+ static void
+ fb_command(char *cmd)
+ {
+ 	int busy = running_live != NULL;
++    if (p1_restart_command(cmd,busy)) return;
+ #ifdef P1_UEFI_STORE
+     /* Embedded boot is the only execution path. Never accept a replacement
+      * payload, raw read or immediate reset while HFSX is mounted. */

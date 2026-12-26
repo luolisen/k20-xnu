@@ -1,0 +1,66 @@
+--- a/kernel/bsd/dev/hakios.raphael-front-preview.h
++++ b/kernel/bsd/dev/hakios.raphael-front-preview.h
+@@ -6,6 +6,21 @@
+ #include "hakios.raphael-session-actuator.h"
+ #include "hakios.raphael-front-session.h"
+ #include "hakios.raphael-rear-session.h"
++
++static bool
++front_session_borrow_locked(void)
++{
++    vm_size_t bytes=RAPHAEL_SLOTS*FRONT_SLOT_BYTES;
++    if (!raphael_session_enabled || !raphael_session_pool || !rear_stop_requested ||
++        raphael_session_active || raphael_session_reading || raphael_session_copying ||
++        raphael_session_streaming || raphael_session_wanted || raphael_session_hw.retain ||
++        front_active || front_reading || front_copying || front_wanted || front_hw.retain ||
++        raphael_preview_fault || bytes>raphael_session_bytes || bytes>RAPHAEL_MAX_FRAME_BYTES)
++        return false;
++    front_pool=raphael_session_pool;
++    front_pool_bytes=bytes;
++    return true;
++}
+ 
+ static int
+ raphael_front_select(uint32_t sensor)
+--- a/kernel/bsd/dev/hakios.raphael-front-session.h
++++ b/kernel/bsd/dev/hakios.raphael-front-session.h
+@@ -141,23 +141,29 @@
+     thread_terminate(current_thread());
+ }
+ 
+-/* Called with preview_lock held. Pool is pinned until kernel exits. */
++/* IMX586 and S5K3T2 cannot own the receiver simultaneously. Reuse the
++ * first three smaller slots of the boot-pinned allocation only after both
++ * the rear worker and its copying reader have left. Camera app launch is
++ * too late to rely on a second multi-megabyte contiguous allocation. */
++static bool front_session_borrow_locked(void);
+ static bool
+ front_session_init(void)
+ {
+     uint32_t enabled=0;
+-    if (front_enabled || !PE_parse_boot_argn("cam_front_session",&enabled,sizeof(enabled)) || !enabled) return true;
+-    front_pool_bytes=RAPHAEL_SLOTS*FRONT_SLOT_BYTES;
+-    if (front_pool_bytes>RAPHAEL_MAX_FRAME_BYTES || kmem_alloc_contig(kernel_map,&front_pool,front_pool_bytes,PAGE_MASK,0,0,
+-        KMA_KOBJECT|KMA_ZERO|KMA_DATA,VM_KERN_MEMORY_IOKIT)!=KERN_SUCCESS) return false;
++    if (!PE_parse_boot_argn("cam_front_session",&enabled,sizeof(enabled)) || enabled!=1) return false;
++    if (!front_session_borrow_locked()) {
++        say("p1front: pool unavailable, no motor command\n");
++        return false;
++    }
++    if (front_enabled) return true;
+     front_reset=raphael_camera_map(0x0390c000,0x1000);
+-    if (!front_reset) { kmem_free(kernel_map,front_pool,front_pool_bytes); front_pool=0; return false; }
++    if (!front_reset) { say("p1front: reset mapping failed\n"); return false; }
+     thread_t thread;
+-    if (kernel_thread_start(front_session_thread,NULL,&thread)!=KERN_SUCCESS) {
+-        kmem_free(kernel_map,front_pool,front_pool_bytes); front_pool=0; return false;
+-    }
++    kern_return_t rc=kernel_thread_start(front_session_thread,NULL,&thread);
++    if (rc!=KERN_SUCCESS) { say("p1front: worker creation failed rc=%d\n",rc); return false; }
+     thread_deallocate(thread); front_enabled=true;
+-    say("raphael-front: persistent session enabled pool=%llu slot=%llu\n",(uint64_t)front_pool_bytes,(uint64_t)FRONT_SLOT_BYTES);
++    say("raphael-front: persistent session enabled pool=%llu slot=%llu shared=1\n",
++        (uint64_t)front_pool_bytes,(uint64_t)FRONT_SLOT_BYTES);
+     return true;
+ }
+ 

@@ -1,0 +1,21 @@
+--- a/kernel/bsd/dev/hakios.ipa.c
++++ b/kernel/bsd/dev/hakios.ipa.c
+@@ -302,7 +302,7 @@
+ 	/* (the completion is also flagged as an interrupt source, masked: cleared) */
+ 	gsi_wr(event ? CNTXT_SRC_EV_CH_IRQ_CLR : CNTXT_SRC_CH_IRQ_CLR, 1u << number);
+ 	if (state != wanted) {
+-		printf("p1gsi: %s event=%u op=%u wanted=%u got=%u error=%#x\n",ch->name,event,opcode,wanted,state,gsi_rd(ERROR_LOG));
++		hakios_tl("p1gsi: %s event=%u op=%u wanted=%u got=%u error=%#x\n",ch->name,event,opcode,wanted,state,gsi_rd(ERROR_LOG));
+ 		gsi_error(ch->name);
+ 		return false;
+ 	}
+--- a/kernel/bsd/dev/hakios.raphael-ipa-boot.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-boot.h
+@@ -213,6 +213,7 @@
+     uint32_t test=0;
+     if(PE_parse_boot_argn("p1_gsi",&test,sizeof(test)) && test){
+         raphael_ipa_stage=79;
++        tell("p1gsi: entry mode=%u test=%u ready=%u\n",mode,test,ripa_data_gsi_ready());
+         if(mode!=5 || test!=1 || !ripa_data_gsi_ready() || !p1_gsi_probe() || !ripa_data_gsi_ready()){
+             ok=false;goto out;
+         }

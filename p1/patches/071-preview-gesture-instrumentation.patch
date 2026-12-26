@@ -1,0 +1,36 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1035,6 +1035,11 @@
+ 	return m;
+ }
+ 
++#ifdef P1_CAMERA_GESTURES
++#include <notify.h>
++#include "camera-inspect.inc"
++#endif
++
+ static void
+ deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+     CFDictionaryRef metadata)
+@@ -1092,6 +1097,10 @@
+ 		say("%s: %ux%u made of every pixel in %.0f ms", out->name, width, height,
+ 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
+ 	}
++#ifdef P1_CAMERA_GESTURES
++    if (pf!=PF_BGRA && !strcmp(out->name,"PrimaryScaler") && (out->rate_frames%15==0))
++        p1_camera_inspect(&frame_isp,f,raw,pb,width,height,pf==PF_420V);
++#endif
+ 	CVPixelBufferUnlockBaseAddress(pb, 0);
+ 	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+ 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+@@ -1124,6 +1133,10 @@
+         }
+         out->rate_last = delivered_at;
+ 		if (out->rate_frames++ == 0) out->rate_first = out->rate_last;
++#ifdef P1_CAMERA_GESTURES
++        if (out->rate_frames%4==0 && !strcmp(out->name,"PrimaryScaler"))
++            (void)notify_post("kg.edu.alan.k20.preview.active");
++#endif
+ 		if (out->rate_frames % 300 == 0) output_rate(out);
+ 	}
+ 	if (trace) {

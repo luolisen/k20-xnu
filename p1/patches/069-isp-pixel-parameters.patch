@@ -1,0 +1,38 @@
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -420,7 +420,7 @@
+ }
+ 
+ static inline void
+-pixel(const struct isp *isp, const struct pipe *p, float r, float g, float b, uint8_t *rgb)
++pixel(const struct pipe *p, float r, float g, float b, uint8_t *rgb)
+ {
+ 	if (p->identity) {
+ 		rgb[0] = curve(p, r * p->m[0][0]);
+@@ -581,7 +581,7 @@
+ 				if (map) preview_lsc_at(map, x, iy, ly, gains);
+ 				else lsc_at(isp, cells_w > 1 ? (float)cx0 / (cells_w - 1) : 0, v_at, gains);
+ 			}
+-			pixel(isp, &p, c[0] * gains[0], c[1] * gains[1], c[2] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
++			pixel(&p, c[0] * gains[0], c[1] * gains[1], c[2] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+ 		}
+ 		return;
+ 	}
+@@ -606,7 +606,7 @@
+ 			if (map) preview_lsc_at(map, x, iy, ly, gains);
+ 			else lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
+ 		}
+-		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
++		pixel(&p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+ 	}
+ }
+ 
+@@ -758,7 +758,7 @@
+ 		if (isp->lsc.on) {
+ 			lsc_at(isp, w > 1 ? (float)x / (w - 1) : 0, v_pos, gains);
+ 		}
+-		pixel(isp, p, sum[0] / (n[0] ? n[0] : 1) * gains[0], sum[1] / (n[1] ? n[1] : 1) * gains[1],
++		pixel(p, sum[0] / (n[0] ? n[0] : 1) * gains[0], sum[1] / (n[1] ? n[1] : 1) * gains[1],
+ 		    sum[2] / (n[2] ? n[2] : 1) * gains[2], rgb + 3 * x);
+ 	}
+ }

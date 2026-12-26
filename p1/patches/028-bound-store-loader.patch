@@ -1,0 +1,129 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -2809,6 +2809,7 @@
+ #include "p1-ufs-cache.inc"
+ #include "p1-lab-data.inc"
+ #include "p1-rtc.inc"
++#include "p1-store-media.inc"
+ 
+ static int
+ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -2875,7 +2876,14 @@
+ 	/* A resident image next to a payload ramdisk: two disks (which is which is decided where the device tree is written). */
+ 	uint64_t rd1_pa = 0, rd1_size = 0;
+ 
+-	if (pi.local_map && (pi.resident_rd || pi.forced_base || !pi.ramdisk ||
++	#ifdef P1_UEFI_STORE
++    if (PLAT!=&platform_raphael || !pi.p1_auto || !pi.ramdisk || pi.lab_map || pi.resident_rd ||
++        pi.forced_base || pi.checkpoint || !pi.local_map ||
++        !p1_media_bind(pi.local_map,pi.local_map_size,pi.cmdline)) {
++        print("P1 store: local binding rejected before kernel start\n");return 0;
++    }
++#endif
++    if (pi.local_map && (pi.resident_rd || pi.forced_base || !pi.ramdisk ||
+ 	    !p1_load_cache(pi.local_map, pi.local_map_size))) return 0;
+ 	if (pi.resident_rd != 0) {
+ 		resident_rd_size = pi.resident_rd;
+@@ -2982,7 +2990,11 @@
+ 			ufs_requested = c[4] - '0';
+ 		}
+ 		if (starts_with(c,"p1_bus=") && (c==pi.cmdline || c[-1]==' ')) {
++#ifdef P1_UEFI_STORE
++            if (p1_bus_requested || c[7]!='3' || (c[8] && c[8]!=' ')) return 0;
++#else
+             if (p1_bus_requested || (c[7]!='1' && c[7]!='2') || (c[8] && c[8]!=' ')) return 0;
++#endif
+             p1_bus_requested=c[7]-'0';
+         }
+         block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
+@@ -3005,6 +3017,13 @@
+ 	if (ufs_requested >= 2) {
+ 		block_start();
+ 	}
++#ifdef P1_UEFI_STORE
++    if (p1_bus_requested!=3 || lab_pa || shadow || ufs_requested!=2 || block_write_requested ||
++        hc_requested || !p1_media_publish()) {
++        print("P1 store: data publication refused\n");return 0;
++    }
++    print("P1 store: dedicated HFSX mailbox, sectors=%d\n",p1_store.sectors);
++#else
+     if (p1_bus_requested==2) {
+         const struct p1_map *m=pi.local_map;
+         if (shadow!=1 || !lab_pa || !m || ufs_requested!=2 || block_write_requested || hc_requested ||
+@@ -3019,6 +3038,7 @@
+         }
+         print("P1 bus: RAM-only mailbox, no flash writes, blocks=%d\n",p1_bus.blocks);
+     }
++#endif
+ 	if (checkpoint == CHECKPOINT_SELFTEST) {
+ 		kernel_mpidr = this_mpidr;
+ 	}
+@@ -3567,6 +3587,15 @@
+                 print("P1 bus: reads=%d writes=%d bytes=%d flushes=%d errors=%d flash-writes=%d\n",
+                     p1_bus.reads,p1_bus.writes,p1_bus.bytes,p1_bus.flushes,p1_bus.errors,block_writes);
+             }
++#ifdef P1_UEFI_STORE
++            if (p1_store.armed) {
++                int clean=reason==0 && !p1_store.errors && !block_writes_refused && !block_writes &&
++                    p1_store.checked==p1_store.bytes && p1_media_flush() && p1_media_marked() &&
++                    p1_store_headers(&p1_store.io,1);
++                print("P1 store: clean shutdown and activation readback=%d\n",(uint64_t)clean);
++                p1_target.enabled=0;
++            }
++#endif
+             if (p1_store.armed) {
+                 print("P1 store: reads=%d writes=%d bytes=%d flushes=%d errors=%d checked=%d physical=%d\n",
+                     p1_store.reads,p1_store.writes,p1_store.bytes,p1_store.flushes,p1_store.errors,p1_store.checked,
+@@ -3692,7 +3721,9 @@
+ static int usb_debug_fault;
+ static uint64_t cd_send_errors,cd_event_errors,cd_duplicate_attach,cd_active_events,cd_timeouts,cd_last_status;
+ /* Power-cycle an unattended RAM session after three minutes without USB progress. */
++#ifndef P1_UEFI_STORE
+ #define P1_USB_IDLE_SECONDS 180ULL
++#endif
+ static uint64_t p1_last_usb_progress;
+ #include "computer-link-usb-wait.inc"
+ 
+@@ -3828,7 +3859,16 @@
+ fb_command(char *cmd)
+ {
+ 	int busy = running_live != NULL;
+-	if (starts_with(cmd, "oem read-part") || starts_with(cmd, "oem hang")) {
++#ifdef P1_UEFI_STORE
++    /* Embedded boot is the only execution path. Never accept a replacement
++     * payload, raw read or immediate reset while HFSX is mounted. */
++    if (!str_eq(cmd,"getvar:product") && !str_eq(cmd,"getvar:version") && !str_eq(cmd,"getvar:result") &&
++        !str_eq(cmd,"getvar:screen") && !str_eq(cmd,"oem log") && !str_eq(cmd,"oem stop") &&
++        !str_eq(cmd,"upload") && (busy || !str_eq(cmd,"reboot"))) {
++        fb_reply("FAIL","dedicated boot, maintenance only");return;
++    }
++#endif
++    if (starts_with(cmd, "oem read-part") || starts_with(cmd, "oem hang")) {
+ 		fb_reply("FAIL", "unavailable in P1 RAM mode");
+ 		return;
+ 	}
+@@ -4203,7 +4243,11 @@
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
+-	print("P1 RAM: XNUP, no recovery, no block writes\n");
++	#ifdef P1_UEFI_STORE
++    print("P1 local: bound system slot, isolated HFSX only\n");
++#else
++    print("P1 RAM: XNUP, no recovery, no block writes\n");
++#endif
+ 
+ 	install_exception_hook();
+ 	if (PLAT == &platform_raphael) {
+@@ -4223,6 +4267,11 @@
+ 	/* Only an explicitly supplied XNUP can start the kernel or the USB console.
+ 	 * Do not consume a recovery request or look up a bundle on the phone. */
+ 	int have_payload = parse_payload(&pi, 0);
++#ifdef P1_UEFI_STORE
++    if (!have_payload || !pi.p1_auto || pi.lab_map) {
++        print("P1 store: automatic package required\n");return 0;
++    }
++#endif
+ 	if (have_payload && pi.p1_auto) {
+ 		/* All boot inputs arrived in the image. USB is optional for debug,
+ 		 * never a reason to wait for an oem run or a host file transfer. */

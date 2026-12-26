@@ -1,0 +1,90 @@
+diff --git a/tools/check-raphael-cpufreq.py b/tools/check-raphael-cpufreq.py
+index d764d7b..c6c0b9f 100644
+--- a/tools/check-raphael-cpufreq.py
++++ b/tools/check-raphael-cpufreq.py
+@@ -24,12 +24,14 @@ static ml_topology_info_t topology;
+ static uint32_t regs[3][0x1400/4], osm_saved[3], osm_low[3], osm_high[3], osm_row[3], osm_khz[3][40];
+ static const uint32_t osm_phys[3] = {0x18323000,0x18325800,0x18327800};
+ static vm_offset_t osm_base[3];
+-static bool osm_stopping, fail_thread;
++static bool osm_stopping, fail_thread, osm_power_policy, osm_valid[3][40];
+ static int osm_lock, mode;
+ static const ml_topology_info_t *ml_get_topology_info(void) { return &topology; }
+ static unsigned domain_of(uint64_t physical) { unsigned c = physical >> 8; return c < 4 ? 0 : c < 7 ? 1 : 2; }
+-static void PE_parse_boot_argn(const char *name, uint32_t *out, unsigned size) {
+-    assert(!strcmp(name,"cpufreq") && size == 4); *out = mode;
++static bool PE_parse_boot_argn(const char *name, uint32_t *out, unsigned size) {
++    assert(size == 4);
++    if (!strcmp(name, "power_policy")) { *out = 1; return true; }
++    assert(!strcmp(name,"cpufreq")); *out = mode; return true;
+ }
+ static void simple_lock_init(int *lock, int type) { (void)lock; (void)type; }
+ static vm_offset_t ml_io_map(uint32_t at, unsigned size) {
+@@ -58,7 +60,7 @@ static void test_start(unsigned requested, unsigned cores, bool fail) {
+         regs[d][(0x110+32)/4] = 1u << 30 | 4u << 16 | (50+d*50);
+         regs[d][(0x110+64)/4] = regs[d][(0x110+32)/4];
+     }
+-    osm_start();
++    osm_start(); assert(osm_power_policy);
+     for (unsigned d = 0; d < 3; d++) {
+         bool owned = cores == 7 || d == 2;
+         if (requested == 2 || owned) {
+diff --git a/tools/check-raphael-gpu.py b/tools/check-raphael-gpu.py
+index 995f9cc..af4ef19 100644
+--- a/tools/check-raphael-gpu.py
++++ b/tools/check-raphael-gpu.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ """Run actual GMU parsing and PDC/RSC setup against RAM, never device registers."""
+ from pathlib import Path
++import os
+ import re
+ import subprocess
+ import tempfile
+@@ -22,7 +23,7 @@ harness = r'''
+ #include <stdlib.h>
+ #include <string.h>
+ static bool a640;
+-static unsigned speed_bin, core_khz;
++static unsigned speed_bin, core_khz, core_max_khz;
+ static uint64_t mach_absolute_time(void) { return 0; }
+ struct gmu_firmware_block { uint32_t address, size, type, value; };
+ static const uint8_t *gmu_firmware;
+@@ -148,6 +149,8 @@ int main(int argc, char **argv) {
+     assert(regs[2][0x12] == 0x80000000 && regs[0][0x1140] == 0x80000001);
+     resources = false; assert(!program_sequencers()); resources = true;
+     uint64_t value;
++    core_khz = 180000; core_max_khz = 585000;
++    assert(hakios_gpu_parameter(4, &value) && value == 585000000);
+     assert(hakios_gpu_parameter(2, &value) && value == 1024 * 1024);
+     assert(hakios_gpu_parameter(6, &value) && value == 0x100000);
+     assert(hakios_gpu_parameter(3, &value) && value == 0x06040001);
+@@ -159,6 +162,8 @@ int main(int argc, char **argv) {
+     assert(program_sequencers() && regs[1][0] == 0);
+     assert(regs[2][0x180] == 0xeaaae5a0 && regs[2][0x12] == 0x80000021);
+     assert(in_tcm(0x10004000) && !in_tcm(0x40000));
++    core_khz = 180000; core_max_khz = 585000;
++    assert(hakios_gpu_parameter(4, &value) && value == 585000000);
+     assert(hakios_gpu_parameter(2, &value) && value == 512 * 1024);
+     assert(hakios_gpu_parameter(6, &value) && value == 0);
+     assert(hakios_gpu_parameter(3, &value) && value == 0x06030500);
+@@ -172,5 +177,5 @@ with tempfile.TemporaryDirectory(prefix='hackios-gpu-') as tmp:
+     (path / 'test.c').write_text(harness)
+     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                     str(path / 'test.c'), '-o', str(path / 'test')], check=True)
+-    subprocess.run([str(path / 'test'), str(root / 'fw-gpu/a640_gmu.bin')], check=True)
++    subprocess.run([str(path / 'test'), str(Path(os.getenv('RAPHAEL_GPU_FW', root / 'fw-gpu')) / 'a640_gmu.bin')], check=True)
+ print('PASS: actual A640 firmware, malformed blocks, PDC/RSC and GPU parameters; 642L preserved (ASan/UBSan)')
+diff --git a/tools/check-raphael-scan.py b/tools/check-raphael-scan.py
+index 42f7ee6..ca0ea18 100644
+--- a/tools/check-raphael-scan.py
++++ b/tools/check-raphael-scan.py
+@@ -7,6 +7,8 @@ import tempfile
+ 
+ root = Path(__file__).resolve().parents[1]
+ source = (root / 'xnu/files/bsd/dev/hakios.display.c').read_text()
++# Brightness lives below the scan backend and has its own DSI test harness.
++source = source[:source.index('static LCK_GRP_DECLARE(brightness_group')]
+ source = re.sub(r'^#include .*\n', '', source, flags=re.M)
+ header = (root / 'xnu/files/bsd/sys/hakios.display.h').read_text()
+ shape = re.search(r'struct hakios_display_scan \{.*?\n\};', header, re.S)[0]

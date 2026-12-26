@@ -1,0 +1,53 @@
+--- a/tools/check-raphael-cpufreq.py
++++ b/tools/check-raphael-cpufreq.py
+@@ -9,7 +9,7 @@
+ source = (root / 'xnu/files/bsd/dev/hakios.cpufreq.c').read_text()
+ decoder = re.search(r'static bool\nosm_lut\(.*?\n\}', source, re.S)[0]
+ start = re.search(r'static void\nosm_start\(.*?\n\}', source, re.S)[0]
+-test = r'''
++test = (root / 'xnu/files/bsd/dev/raphael-power-policy.h').read_text() + r'''
+ #include <assert.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -51,6 +51,7 @@
+ ''' + start + r'''
+ static void test_start(unsigned requested, unsigned cores, bool fail) {
+     memset(osm_base,0,sizeof(osm_base)); memset(regs,0,sizeof(regs));
++    memset(osm_valid,0,sizeof(osm_valid)); memset(osm_khz,0,sizeof(osm_khz));
+     mode = requested; fail_thread = fail; osm_stopping = false;
+     topology.num_cpus = cores;
+     for (unsigned i = 0; i < cores; i++) topology.cpus[i].phys_id = (uint64_t)(7-i) << 8;
+@@ -73,7 +74,26 @@
+ }
+ int main(void) {
+     test_start(1,7,false); test_start(2,7,false); test_start(2,1,false);
+-    test_start(1,1,false); test_start(2,7,true);
++    test_start(1,1,false); test_start(2,7,true); test_start(3,7,false); test_start(3,7,true);
++    /* The real loader occupies CPU 0. Only the three XNU-owned little cores
++       may share this opt-in floor. Exclude boost and repeated trailing rows. */
++    test_start(3,7,false);
++    memset(osm_khz,0,sizeof(osm_khz));
++    uint32_t little[] = {4u << 16, 0x40040020u, 0x40010028u, 0x4004002au,
++                         0x40040038u, 0x4004005du, 0x4004005du, 0x40040028u};
++    for(unsigned i=0;i<sizeof(little)/sizeof(*little);i++)regs[0][(0x110+32*i)/4]=little[i];
++    osm_start();
++    assert(osm_low[0]==3 && osm_high[0]==5 && osm_khz[0][3]==806400 && osm_khz[0][5]==1785600);
++    assert(!osm_valid[0][0] && !osm_valid[0][1] && !osm_valid[0][2] && !osm_valid[0][6] && !osm_valid[0][7]);
++    for(unsigned current=3;current<=5;current++)for(unsigned load=0;load<=105;load++) {
++        unsigned row=raphael_cpu_row(osm_khz[0],osm_valid[0],3,5,current,load,false);
++        assert(row>=3 && row<=5 && osm_valid[0][row]);
++        assert(raphael_cpu_row(osm_khz[0],osm_valid[0],3,5,current,load,true)==5);
++    }
++    assert(raphael_cpu_row(osm_khz[0],osm_valid[0],3,5,5,0,false)==3);
++    assert(raphael_cpu_row(osm_khz[0],osm_valid[0],3,5,5,100,false)==5);
++    assert(raphael_gpu_level(585000,0,100000)==1 && raphael_gpu_level(585000,100000,100000)==4);
++    assert(raphael_gpu_level(585000,40000,100000)==3 && raphael_gpu_level(585000,0,0)==4);
+     uint32_t entries[40] = {0}, khz[40] = {0}, low = 0, high = 0;
+     entries[0] = 4u << 16;
+     entries[1] = 1u << 30 | 4u << 16 | 50;
+@@ -102,4 +122,4 @@
+     subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                     str(path / 'check.c'), '-o', str(path / 'check')], check=True)
+     subprocess.run([str(path / 'check')], check=True)
+-print('PASS: actual OSM LUT/start, adaptive/max modes, firmware-owned cores and startup rollback (ASan/UBSan)')
++print('PASS: actual OSM LUT/start, adaptive/max/loader-floor modes, valid rows, GPU votes, firmware-owned cores and startup rollback (ASan/UBSan)')

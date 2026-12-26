@@ -1,0 +1,19 @@
+--- a/kernel/bsd/dev/hakios.raphael-sim.h
++++ b/kernel/bsd/dev/hakios.raphael-sim.h
+@@ -157,6 +157,7 @@
+     return a->state==7 && (a->type==1 || a->type==2)?a->type:0;
+ }
+ #include "p1-pdc.inc"
++#include "p1-pdc-watch.inc"
+ static int
+ raphael_sim_request(struct raphael_sim_client *q,uint16_t msg,const uint8_t *body,size_t n)
+ {
+@@ -481,7 +482,7 @@
+         if(now>=p1_rf_fault_time && now-p1_rf_fault_time>=delay[p1_rf_fault_reads])
+             p1_rf_fault_snapshot(2+p1_rf_fault_reads++);
+     }
+-    if(p1_rf.test==1)p1_pd_tick(now);
++    if(p1_rf.test==1){p1_pd_tick(now);p1_pdw_step(now);}
+     bool changed=raphael_nas.answers!=raphael_nas_answers;
+     if(changed || now>=raphael_sim_poll) {
+         raphael_nas_answers=raphael_nas.answers;

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.raphael.p1.motion</string>
+<key>CFBundleName</key><string>Raphael Motion Test</string>
+<key>CFBundleExecutable</key><string>p1-motion</string>
+<key>NSMotionUsageDescription</key><string>Check motion sensor delivery on the development device.</string>
+</dict></plist>

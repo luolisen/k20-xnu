@@ -1,0 +1,160 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -323,9 +323,15 @@
+  * ours -- the Wi-Fi's <617 616> are in the same order; taken the other way round, the DSP made
+  * our item its own and never said "up" --, and qcom,smem-id of qcom,lpass@3700000).
+  */
+-#define ITEM_SMP2P_OURS         429
+-#define ITEM_SMP2P_THEIRS       443
+-#define ITEM_CRASH_REASON       423
++#include "p1-slpi-layout.h"
++static bool p1_sensor_edge;
++static volatile bool p1_slpi_cancel;
++static vm_offset_t p1_slpi_apcs;
++static uint32_t p1_slpi_lookup(uint32_t,uint32_t *);
++static bool p1_slpi_shutdown(void);
++#define ITEM_SMP2P_OURS         (p1_sensor_edge ? P1_SLPI_OUT : 429u)
++#define ITEM_SMP2P_THEIRS       (p1_sensor_edge ? P1_SLPI_IN : 443u)
++#define ITEM_CRASH_REASON       (p1_sensor_edge ? P1_SLPI_CRASH : 423u)
+ 
+ static const volatile uint8_t *smem;
+ 
+@@ -436,6 +442,7 @@
+ static uint32_t
+ smem_item(uint32_t item, uint32_t *size)
+ {
++	if (p1_sensor_edge) return p1_slpi_lookup(item,size);
+ 	static struct smem_item found[256];
+ 	static const uint16_t hosts[2][2] = { { SMEM_US, SMEM_ADSP }, { SMEM_GLOBAL, SMEM_GLOBAL } };
+ 
+@@ -528,7 +535,9 @@
+ 			return false;
+ 		}
+ 	}
+-	return smem_peek(at, words, sizeof(*words)) && words->magic == SMP2P_MAGIC;
++	return smem_peek(at, words, sizeof(*words)) && words->magic == SMP2P_MAGIC &&
++	    (!p1_sensor_edge || (words->local==P1_SLPI_HOST && words->remote==SMEM_US &&
++	    (words->version&255)==SMP2P_VERSION && words->valid<=words->total && words->total<=16));
+ }
+ 
+ static int
+@@ -622,6 +631,12 @@
+ static void
+ adsp_ring(uint32_t client, uint32_t signal)
+ {
++    if (p1_sensor_edge) {
++        if (!p1_slpi_apcs) return;
++        settle();
++        wr(p1_slpi_apcs+0x0c,client==IPCC_AOP?1u:1u<<(signal==IPCC_SMP2P?P1_SLPI_SMP_BIT:P1_SLPI_GLINK_BIT));
++        return;
++    }
+     if (hakios_is_raphael()) {
+         static vm_offset_t apcs;
+         if (!apcs) apcs=ml_io_map(0x17c00000,0x1000);
+@@ -1654,8 +1669,9 @@
+ 	struct smp2p ours;
+ 	uint32_t cacheline = 0, size = 0, partition, name[4] = { 0 };
+ 
+-	announce("look for an SMP2P item of ours (429) in our partition with the audio DSP, make it if there is none, and fill it in");
+-	partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
++	uint16_t host=p1_sensor_edge ? P1_SLPI_HOST : SMEM_ADSP;
++	announce("look for the APPS SMP2P item in the selected DSP partition");
++	partition = smem_partition(SMEM_US, host, &cacheline, &size);
+ 	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
+ 		printf("adsp: %u: there is no such partition\n", step);
+ 		return false;
+@@ -1682,7 +1698,7 @@
+ 	}
+ 	settle();
+ 	smem_poke(our_item, SMP2P_MAGIC);
+-	smem_poke(our_item + SMP2P_AT_PROCESSORS, SMEM_US | SMEM_ADSP << 16);
++	smem_poke(our_item + SMP2P_AT_PROCESSORS, SMEM_US | (uint32_t)host << 16);
+ 	strlcpy((char *)name, OUR_ENTRY_STOP, sizeof(name));
+ 	for (uint32_t word = 0; word < 4; word++) {
+ 		smem_poke(our_item + SMP2P_AT_NAME(0) + 4 * word, name[word]);
+@@ -2098,14 +2114,17 @@
+ 		}
+ 		glink_peek(&message, 0, sizeof(message));
+ 		if (message.command == GLINK_OPEN) {
++			if (!message.param2 || message.param2 > glink.theirs_size) {glink.broken=true;return;}
+ 			length += message.param2;
+ 		} else if (message.command == GLINK_INTENT) {
++			if (message.param2 > glink.theirs_size/8) {glink.broken=true;return;}
+ 			length += 8 * message.param2;
+ 		} else if (message.command == GLINK_DATA || message.command == GLINK_DATA_MORE) {
+ 			if (waiting < 16) {
+ 				return;
+ 			}
+ 			glink_peek(words, 8, 8);
++			if (words[0] > glink.theirs_size) {glink.broken=true;return;}
+ 			length = 16 + words[0];
+ 		}
+ 		length = (length + 7) & ~7u;
+@@ -2147,7 +2166,7 @@
+ 			glink_advance(length);
+ 			channel = NULL;
+ 			for (unsigned c = 0; c < CHANNELS; c++) {
+-				if (strcmp(name, glink.channel[c].name) == 0) {
++				if ((!p1_sensor_edge || c==CHANNEL_QRTR) && strcmp(name, glink.channel[c].name) == 0) {
+ 					channel = &glink.channel[c];
+ 				}
+ 			}
+@@ -2576,11 +2595,11 @@
+ 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
+ 		if (header.size < 4 || ((control.command == QRTR_NEW_SERVER || control.command == QRTR_DEL_SERVER) &&
+ 		    header.size < sizeof(control))) return;
+-		p1_slim_event(&header, &control);
++		if (!p1_sensor_edge) p1_slim_event(&header, &control);
+ 		qrtr_control(&header, &control);
+ 		return;
+ 	}
+-	if (p1_slim_receive(&header, data + at)) return;
++	if (!p1_sensor_edge && p1_slim_receive(&header, data + at)) return;
+ 	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
+ 	    header.from_node, header.from_port, header.to_port);
+ }
+@@ -3275,6 +3294,13 @@
+ void
+ hakios_adsp_stop(void)
+ {
++	p1_slpi_cancel=true;
++	if (p1_sensor_edge) {
++		lck_mtx_lock(&dsp_lock);
++		if (dsp_started) (void)p1_slpi_shutdown();
++		lck_mtx_unlock(&dsp_lock);
++		return;
++	}
+ 	battmgr_stop();
+ 	if (p1_slim_mode==10) hakios_mic_dsp_down();
+ 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
+@@ -3302,6 +3328,12 @@
+ void
+ hakios_adsp_quiesce(void)
+ {
++	if (p1_sensor_edge) {
++		p1_slpi_cancel=true;
++		leaving=true;
++		if (dsp_started) (void)p1_slpi_shutdown();
++		return;
++	}
+ 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
+ 	if (!dsp_started) {
+ 		return;
+@@ -3390,6 +3422,7 @@
+ 
+ 	uint32_t survey = 0;
+ 	if (PE_parse_boot_argn("p1_slpi", &survey, sizeof(survey))) {
++		p1_sensor_edge = survey==2 && p1_slpi_allowed();
+ 		p1_slpi_survey_start();
+ 		return;
+ 	}
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1259,6 +1259,7 @@
+ }
+ 
+ #include "hakios.raphael-clock-votes.h"
++#include "p1-slpi-proxy.inc"
+ 
+ static void
+ raphael_camera_rpmh_reference(void)

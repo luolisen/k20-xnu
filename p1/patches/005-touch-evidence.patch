@@ -1,0 +1,94 @@
+diff --git a/kernel/bsd/dev/raphael_touch.c b/kernel/bsd/dev/raphael_touch.c
+index 727c15b..e80cf03 100644
+--- a/kernel/bsd/dev/raphael_touch.c
++++ b/kernel/bsd/dev/raphael_touch.c
+@@ -63,6 +63,8 @@ static struct {
+ 	uint32_t latency;
+ 	uint64_t poll_time;
+ 	unsigned sent, got;
++	/* Successful hardware reports only, never synthetic /dev/hakios-touch events. */
++	uint32_t reports, downs, ups, report_errors, max_fingers;
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
+ } st;
+ static int touch_sleep_chan;
+@@ -221,6 +223,8 @@ raphael_touch_quiesce(void)
+ {
+ 	/* Called after the other CPUs stop, so no thread can start another I2C command. */
+ 	if (!st.started || !st.se) return;
++	hakios_tl("raphael-touch: reports=%u downs=%u ups=%u peak=%u errors=%u\n",
++	    st.reports, st.downs, st.ups, st.max_fingers, st.report_errors);
+ 	if (touch_rd(st.se, SE_STATUS) & 1u) touch_abort();
+ 	if (!touch_idle_fifo()) printf("raphael-touch: FIFO not idle on return\n");
+ 	st.dead = true;
+@@ -390,7 +394,7 @@ touch_normandy_probe(void)
+ 	if (!err) {
+ 		err = touch_read(0x5d, 0x4541, true, &sensor, 1);
+ 	}
+-	printf("raphael-touch: Normandy pid=%02x%02x%02x%02x sensor=%u err=%d\n",
++	hakios_tl("raphael-touch: Normandy pid=%02x%02x%02x%02x sensor=%u err=%d\n",
+ 	    pid[0], pid[1], pid[2], pid[3], sensor, err);
+ 	if (err || memcmp(pid, "9886", sizeof(pid)) || (sensor & 15u) > 1u) {
+ 		return ENODEV;
+@@ -478,6 +482,12 @@ touch_normandy(void)
+ 		err = touch_normandy_write(NORMANDY_EVENT, 0);
+ 	}
+ 	if (!err) {
++		st.reports++;
++		st.downs += (uint32_t)__builtin_popcount(mask & ~st.active);
++		st.ups += (uint32_t)__builtin_popcount(st.active & ~mask);
++		if (n > st.max_fingers) st.max_fingers = n;
++		if (!st.active && mask && st.downs <= 2)
++			hakios_tl("raphael-touch: physical contact, fingers=%u\n", n);
+ 		touch_report(mask, x, y);
+ 	}
+ 	return err;
+@@ -551,7 +561,7 @@ touch_thread(void *arg __unused, wait_result_t result __unused)
+ 	st.gpio = ml_io_map(0x03d00000u, 0x7b000);
+ 	st.se = ml_io_map(0x00c88000u, 0x4000);
+ 	if (!st.gcc || !st.gpio || !st.se || !touch_clocks() || !touch_se_init()) {
+-		printf("raphael-touch: initialization failed\n");
++		hakios_tl("raphael-touch: initialization failed\n");
+ 		goto out;
+ 	}
+ 	/* All six pins are in SM8150's SOUTH tile; keep reset asserted while rails settle. */
+@@ -570,19 +580,20 @@ touch_thread(void *arg __unused, wait_result_t result __unused)
+ 	int err = touch_normandy_probe();
+ 	st.probing = false;
+ 	if (err) {
+-		printf("raphael-touch: Normandy probe failed %d\n", err);
++		hakios_tl("raphael-touch: Normandy probe failed %d\n", err);
+ 		goto out;
+ 	}
+ 	awake = true;
+-	printf("raphael-touch: GT9886 ready, 1080x2340\n");
++	hakios_tl("raphael-touch: GT9886 ready, 1080x2340\n");
+ 	clock_interval_to_deadline(1, NSEC_PER_SEC, &esd_deadline);
+ 	/* shortcut: 8 ms includes I2C time; add IRQ/suspend with power management. */
+ 	while (!st.dead) {
+ 		clock_interval_to_deadline(8, NSEC_PER_MSEC, &deadline);
+ 		err = touch_normandy();
+ 		if (err) {
++			st.report_errors++;
+ 			if ((errors++ % 100u) == 0) {
+-				printf("raphael-touch: report error %d, IRQ %#x\n", err, st.irq_status);
++				hakios_tl("raphael-touch: report error %d, IRQ %#x\n", err, st.irq_status);
+ 			}
+ 			if (errors == 10) touch_report(0, st.x, st.y);
+ 		} else {
+@@ -591,7 +602,7 @@ touch_thread(void *arg __unused, wait_result_t result __unused)
+ 		if (mach_absolute_time() >= esd_deadline) {
+ 			clock_interval_to_deadline(1, NSEC_PER_SEC, &esd_deadline);
+ 			if (touch_normandy_write(NORMANDY_ESD, 0xaa)) {
+-				printf("raphael-touch: ESD tick failed\n");
++				hakios_tl("raphael-touch: ESD tick failed\n");
+ 				break;
+ 			}
+ 		}
+@@ -616,6 +627,6 @@ raphael_touch_init(void)
+ 	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	} else {
+-		printf("raphael-touch: cannot create polling thread\n");
++		hakios_tl("raphael-touch: cannot create polling thread\n");
+ 	}
+ }

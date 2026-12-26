@@ -1,0 +1,23 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -3379,6 +3379,8 @@
+ 	thread_terminate(current_thread());
+ }
+ 
++#include "p1-slpi-survey.inc"
++
+ /* Called while the system starts (bsd/dev/hakios.input.c), after the Wi-Fi's start has been set going. */
+ void
+ hakios_adsp_init(void)
+@@ -3386,6 +3388,11 @@
+ 	uint32_t on = 0;
+ 	thread_t thread;
+ 
++	uint32_t survey = 0;
++	if (PE_parse_boot_argn("p1_slpi", &survey, sizeof(survey))) {
++		p1_slpi_survey_start();
++		return;
++	}
+ 	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
+ 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on < 1 || on > 11)) {
+ 		return;

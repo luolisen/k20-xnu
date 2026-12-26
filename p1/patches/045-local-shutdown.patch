@@ -1,0 +1,171 @@
+--- a/kernel/bsd/kern/kern_shutdown.c
++++ b/kernel/bsd/kern/kern_shutdown.c
+@@ -54,6 +54,10 @@
+ #include <sys/filedesc.h>
+ #include <mach/host_priv.h>
+ #include <mach/host_reboot.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++extern bool p1_shutdown_begin(void);
++extern void p1_shutdown_commit(bool halt);
++#endif
+ 
+ #include <security/audit/audit.h>
+ 
+@@ -177,6 +181,9 @@
+ reboot_kernel(int howto, char *message)
+ {
+ 	int hostboot_option = 0;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    bool p1_local_shutdown=false;
++#endif
+ 	uint64_t startTime;
+ 
+ 	if ((howto & (RB_PANIC | RB_QUICK)) == (RB_PANIC | RB_QUICK)) {
+@@ -190,6 +197,10 @@
+ 		return EBUSY;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (!(howto & (RB_QUICK | RB_NOSYNC | RB_PANIC | RB_UPSDELAY)))
++        p1_local_shutdown=p1_shutdown_begin();
++#endif
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/
+@@ -338,6 +349,9 @@
+ 		hostboot_option = HOST_REBOOT_UPSDELAY;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (p1_local_shutdown) p1_shutdown_commit((howto & RB_HALT)!=0);
++#endif
+ 	host_reboot(host_priv_self(), hostboot_option);
+ 	/*
+ 	 * should not be reached
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -27,6 +27,14 @@
+ #include <vm/vm_page.h>
+ #include <vm/vm_compressor.h>
+ #include <sys/reboot.h>
++#include "p1-power.h"
++
++/* Only reboot_kernel can commit a local power action, after normal VFS
++ * shutdown. USB maintenance stops keep their log available to the host. */
++static uint64_t p1_power_return;
++static bool p1_stop_from_usb;
++bool p1_shutdown_begin(void);
++void p1_shutdown_commit(bool halt);
+ 
+ /*
+  * The console log handed back to the loader. A long session writes more than fits, and both
+@@ -444,7 +452,7 @@
+ 			loader_log_putc(*c);
+ 		}
+ 	}
+-	loader_jump(0, 0);
++	loader_jump(0, __atomic_load_n(&p1_power_return,__ATOMIC_ACQUIRE));
+ }
+ 
+ /* Bring-up aid: stop here if the loader asked for checkpoint n. */
+@@ -527,6 +535,32 @@
+  */
+ static thread_call_t loader_stop_call;
+ 
++/* Called once by the thread that won system_inshutdown, with all services
++ * still schedulable. Do not touch storage before sync and both unmounts. */
++bool
++p1_shutdown_begin(void)
++{
++    char volume[64]={0};
++    uint32_t bus=0;
++    if(!PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) ||
++        (strcmp(volume,"ufs_darwin_data") && strcmp(volume,"md2")))return false;
++    raphael_touch_stop();
++    hakios_raphael_front_stop();
++    hakios_wifi_stop();
++    hakios_adsp_stop();
++    hakios_mpss_stop();
++    return !strcmp(volume,"ufs_darwin_data") &&
++        PE_parse_boot_argn("p1_bus",&bus,sizeof(bus)) && (bus==3 || bus==4);
++}
++
++void
++p1_shutdown_commit(bool halt)
++{
++    uint64_t action=p1_stop_from_usb?P1_STOP_USB:(halt?P1_RESET_OFF:P1_RESET_COLD);
++    printf("P1 power: orderly request source=%s halt=%u\n",p1_stop_from_usb?"host":"local",halt);
++    __atomic_store_n(&p1_power_return,action,__ATOMIC_RELEASE);
++}
++
+ /* A mounted persistent data volume must leave through XNU's normal shutdown.
+  * Its driver remains alive while processes exit and vfs_unmountall flushes it.
+  * On this port halt_all_cpus ultimately hands control back to the loader.
+@@ -540,13 +574,7 @@
+         (strcmp(volume,"ufs_darwin_data") && strcmp(volume,"md2")))return false;
+     loader_live.stop=0;
+     printf("loader: persistent stop requests orderly XNU shutdown (sync/unmount enabled)\n");
+-    if (!strcmp(volume,"md2") || !strcmp(volume,"ufs_darwin_data")) {
+-        raphael_touch_stop();
+-        hakios_raphael_front_stop();
+-        hakios_wifi_stop();
+-        hakios_adsp_stop();
+-        hakios_mpss_stop();
+-    }
++    p1_stop_from_usb=true;
+     int error=reboot_kernel(RB_HALT,NULL);
+     printf("loader: orderly shutdown returned %d; raw stop refused\n",error);
+     return true;
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -887,6 +887,11 @@
+  * for the commands that the host sends meanwhile (usb_poll_command).
+  */
+ static const struct kernel_live *running_live;
++#ifdef P1_UEFI_STORE
++#include "p1-power.h"
++static int p1_usb_stop;
++static int p1_reset_pending=-1;
++#endif
+ static uint64_t running_slide;
+ static void usb_poll_command(void);
+ 
+@@ -3594,6 +3599,14 @@
+                     p1_store_headers(&p1_store.io,1);
+                 print("P1 store: clean shutdown and activation readback=%d\n",(uint64_t)clean);
+                 p1_target.enabled=0;
++#ifdef P1_GUARDED_FILE
++                int installed=0;
++#else
++                int installed=1;
++#endif
++                p1_reset_pending=p1_reset_type(reason,loader_ctx[CTX_ESR],clean,p1_usb_stop,installed);
++                print("P1 power: host=%d ack=%d action=%d\n",(uint64_t)p1_usb_stop,
++                    (uint64_t)(loader_ctx[CTX_ESR]==P1_STOP_USB),(uint64_t)(p1_reset_pending+1));
+             }
+ #endif
+             if (p1_store.armed) {
+@@ -3926,6 +3939,9 @@
+ 		} else if (starts_with(cmd, "oem stop")) {
+ 			/* the kernel looks at this once a second and comes back as it does when its time is up */
+ 			if (busy) {
++#ifdef P1_UEFI_STORE
++                p1_usb_stop=1;
++#endif
+ 				((struct kernel_live *)(uintptr_t)running_live)->stop = 1;
+ 			}
+ 			fb_reply("OKAY", "");
+@@ -4339,6 +4355,13 @@
+ 			set_result("not-started", 0, 0);
+ 			compose_logs(NULL, 0);
+ 		}
++#ifdef P1_UEFI_STORE
++        if (p1_reset_pending>=0) {
++            hc_take_back("after clean local shutdown");
++            ST->rt->reset_system(p1_reset_pending,0,0,NULL);
++            print("P1 power: firmware did not perform reset\n");
++        }
++#endif
+ 		if (console) usb_command_loop();
+ 		reboot();
+ 		return 0;

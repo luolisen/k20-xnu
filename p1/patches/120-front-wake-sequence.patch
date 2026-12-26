@@ -1,0 +1,34 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4279,6 +4279,31 @@
+ 				else if (hall == 7) { (void)p1_wave_test(); return; }
+ 				else if (hall == 8) { (void)p1_field_track(); return; }
+ 				else if (hall == 9) { (void)p1_loopback(); return; }
++				else if (hall == 10) {
++					/* One explicitly selected, RAM-only commissioning attempt.
++					 * Camera and codec may run only with gates and pads restored. */
++					uint32_t value=0;
++					bool profile=PE_parse_boot_argn("ufs_write",&value,sizeof(value)) && !value &&
++						PE_parse_boot_argn("p1_join",&value,sizeof(value)) && value==1 &&
++						PE_parse_boot_argn("p1_slim",&value,sizeof(value)) && value==7 &&
++						PE_parse_boot_argn("cam_front_motor",&value,sizeof(value)) && !value &&
++						PE_parse_boot_argn("cam_front_probe",&value,sizeof(value)) && value==2 &&
++						PE_parse_boot_argn("cam_front_shot",&value,sizeof(value)) && value==1 &&
++						PE_parse_boot_argn("cam_session",&value,sizeof(value)) && value==1 &&
++						PE_parse_boot_argn("cam_af",&value,sizeof(value)) && value==3 &&
++						!PE_parse_boot_argn("p1_bus",&value,sizeof(value)) &&
++						!PE_parse_boot_argn("p1_hobs",&value,sizeof(value));
++					if (!profile) {
++						say("p1wake: rejected profile motor=0\n");
++						return;
++					}
++					struct p1_wake_trace trace={0};
++					bool passed=p1_pilot_run(&trace);
++					bool safe=trace.cleanup && raphael_motor.ready && !raphael_motor.dirty && !raphael_motor.up &&
++						!p1_limit_get() && !p1_watch_get() && !leaving;
++					say("p1wake: complete=%u idle=%u\n",passed,safe);
++					if (!safe) return;
++				}
+ 				else if (!p1_hall_probe(hall)) return;
+ 			}
+ 			uint32_t front_probe = 0;

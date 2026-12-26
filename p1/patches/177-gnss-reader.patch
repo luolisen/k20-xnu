@@ -1,0 +1,22 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -165,6 +165,9 @@
+ #include <vm/memory_types.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
+ #include <sys/hakios.input.h>
+ #include <sys/hakios.qmi.h>
+ #include <sys/hakios.qrtr.h>
+@@ -3762,7 +3765,9 @@
+ #define P1_LOC_VENDOR_ORIGINS 1
+ /* Only an explicitly requested low-power RAM trial can load verified orbit data. */
+ #define P1_LOC_XTRA_RAM 1
++#define P1_LOC_PRIVATE_READER 1
+ #include "p1-loc.inc"
++#undef P1_LOC_PRIVATE_READER
+ #undef P1_LOC_XTRA_RAM
+ #undef P1_LOC_VENDOR_ORIGINS
+ #undef P1_LOC_QUERY_ORBITS

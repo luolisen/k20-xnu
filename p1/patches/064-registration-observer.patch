@@ -1,0 +1,211 @@
+--- a/kernel/bsd/dev/hakios.raphael-sim.h
++++ b/kernel/bsd/dev/hakios.raphael-sim.h
+@@ -4,6 +4,7 @@
+  * RF/data bring-up is separate: this client does not start WDS or program IPA.
+  */
+ #include <sys/hakios.nas.h>
++#include "p1-registration.h"
+ #include <sys/sysctl.h>
+ #define RAPHAEL_SIM_CARDS 8
+ #define RAPHAEL_SIM_APPS 16
+@@ -91,6 +92,23 @@
+ static unsigned raphael_power_tried,raphael_nas_answers;
+ static uint64_t raphael_sim_began,raphael_sim_poll,raphael_sim_report;
+ static unsigned raphael_sim_round;
++static struct p1_reg p1_rf;
++static uint64_t p1_rf_report;
++static enum p1_reg_action p1_rf_pending;
++static uint32_t p1_rf_dms_ok,p1_rf_dms_bad;
++static bool p1_rf_configured(void)
++{
++    uint32_t v=0;
++    if (!PE_parse_boot_argn("p1_rf",&v,sizeof v) || (v!=1 && v!=2))return false;
++    if (hakios_wifi_option("ipa_preboot")!=6 || hakios_wifi_option("p1_wan")!=1 ||
++        hakios_wifi_option("p1_rmtfs")!=1 || hakios_wifi_option("ufs")!=2 ||
++        hakios_wifi_option("ufs_write") || hakios_wifi_option("ufs_native") ||
++        hakios_wifi_option("p1_bus") || hakios_wifi_option("p1_md") ||
++        hakios_wifi_option("modem") || hakios_wifi_option("adsp") ||
++        hakios_wifi_option("uim_switch") || hakios_wifi_option("chg") || raphael_baseband_enabled())return false;
++    p1_rf.mode=-1;p1_rf.test=(uint8_t)v;
++    return true;
++}
+ 
+ static struct raphael_home_network raphael_home;
+ static char raphael_provider[64];
+@@ -218,10 +236,30 @@
+ 	if(!indication) {
+ 		if(!result) return; q->pending=false;q->responded=true;
+ 		if(raphael_sim_u16(result)) {
++            if(q==&raphael_dms && p1_rf.test) {
++                p1_rf_dms_bad++;p1_reg_close(&p1_rf,now_us(),P1_REFUSED);
++                printf("p1rf: DMS rejected msg=%u error=%u\n",msg,raphael_sim_u16(result+2));
++            }
+ 			printf("raphael-sim: service=%#x msg=%#x QMI-error=%u\n",q->service,msg,raphael_sim_u16(result+2));return;
+ 		}
+ 	}
+ 	if(q==&raphael_dms) {
++        if(p1_rf.test) {
++            int value_mode=-1;uint8_t restrict_flag=2;
++            if(!p1_reg_dms(m,n,q->transaction,msg,&value_mode,&restrict_flag)) {
++                p1_rf_dms_bad++;p1_reg_close(&p1_rf,now_us(),P1_REFUSED);
++                printf("p1rf: DMS malformed msg=%u\n",msg);return;
++            }
++            p1_rf_dms_ok++;
++            if(msg==0x2d)p1_reg_read(&p1_rf,now_us(),value_mode,restrict_flag);
++            if(msg==0x2e && p1_rf_pending!=P1_GET) {
++                if(p1_rf_pending==P1_ONCE)p1_rf.acknowledged=true;
++                if(p1_rf_pending==P1_RESTORE)p1_rf.low_ack=true;
++                printf("p1rf: matched set mode=%d result=0\n",p1_rf_pending==P1_ONCE?0:1);
++                p1_rf_pending=P1_GET;
++                return;
++            }
++        }
+ 		if(msg==0x2d && value && value_n==1) {
+ 			if(raphael_modem_mode!=value[0]) printf("raphael-sim: modem-mode=%u (0 online,1 low-power,3 offline)\n",value[0]);
+ 			raphael_modem_mode=value[0];
+@@ -256,6 +294,10 @@
+ 	if(!arrived) {
+ 		if(q->node==node && q->remote==remote) {
+ 			q->remote=0;q->pending=false;q->responded=false;
++            if(q==&raphael_dms && p1_rf.test) {
++                p1_rf.last=0;p1_rf.qualified=0;p1_rf.mode=-1;raphael_modem_mode=-1;
++                p1_reg_close(&p1_rf,now_us(),P1_LOST);
++            }
+ 			if(q==&raphael_uim) {raphael_card_valid=false;raphael_sim_state=raphael_sim_slot=0;raphael_home_clear();}
+ 			if(q==&raphael_operator)raphael_home_clear();
+ 		}
+@@ -276,6 +318,9 @@
+ raphael_sim_close(void)
+ {
+ 	if(!raphael_sim_started || raphael_sim_finished) return;
++    if(p1_rf.test)printf("p1rf: end test=%u phase=%u checked=%u ack=%u confirmed=%u stable=%u restored=%u reads=%u reason=%u\n",
++        p1_rf.test,p1_rf.phase,p1_rf.checked,p1_rf.acknowledged,p1_rf.confirmed,p1_rf.registered,
++        p1_rf.phase==P1_LOW,p1_rf.returned,p1_rf.reason);
+ 	if(raphael_uim.local) qrtr_close(raphael_uim.local);
+ 	if(raphael_dms.local) qrtr_close(raphael_dms.local);
+ 	if(raphael_operator.local)qrtr_close(raphael_operator.local);
+@@ -284,6 +329,36 @@
+ 	hakios_nas_client_close(&raphael_nas);hakios_raphael_cellular_commit(false,NULL);
+ 	bzero(&raphael_cards,sizeof(raphael_cards));raphael_sim_state=raphael_sim_slot=0;
+ 	raphael_sim_finished=true;
++}
++static int p1_rf_tick(uint64_t now)
++{
++    struct p1_reg_sample v={
++        .now=now,.temperature=hakios_battery_temperature(),.serving=raphael_nas.serving_answers,
++        .registered=raphael_nas.state.registered,.signal=raphael_nas.state.has_signal,
++        .settled=now-raphael_sim_began>=25000000,
++        .ready=p1_rf_link_ready() && raphael_spn_app_type()!=0 && raphael_sim_slot==2 &&
++            raphael_nas.connected && raphael_nas.peer_node==qrtr_peer &&
++            raphael_dms.node==qrtr_peer && raphael_dms.instance==0 &&
++            raphael_uim.node==qrtr_peer && raphael_operator.node==qrtr_peer &&
++            raphael_nas.peer_port==raphael_operator.remote && !raphael_baseband_enabled()
++    };
++    enum p1_reg_phase prior=p1_rf.phase;
++    enum p1_reg_action action=p1_reg_step(&p1_rf,v);
++    if(now>=p1_rf_report || prior!=p1_rf.phase || action!=P1_GET) {
++        printf("p1rf: phase=%u test=%u ready=%u qualified=%u mode=%d restrict=%u thermal=%d dms=%u bad=%u serving=%u reg=%u cs=%u ps=%u rat=%u signal=%u dbm=%d bars=%u stable=%u low=%u reason=%u\n",
++            p1_rf.phase,p1_rf.test,v.ready,p1_rf.qualified,p1_rf.mode,p1_rf.restriction,v.temperature,
++            p1_rf_dms_ok,p1_rf_dms_bad,v.serving,raphael_nas.registration,raphael_nas.cs_attach,
++            raphael_nas.ps_attach,raphael_nas.serving_radio,raphael_nas.signal_answers,raphael_nas.state.dbm,
++            raphael_nas.state.bars,p1_rf.registered,p1_rf.returned,p1_rf.reason);
++        p1_rf_report=now+3000000;
++    }
++    if(action==P1_GET)return 0;
++    const uint8_t body[]={1,1,0,action==P1_ONCE?0:1};
++    p1_rf_pending=action;
++    int error=raphael_sim_request(&raphael_dms,0x2e,body,sizeof body);
++    printf("p1rf: set mode=%u sent=%u restores=%u\n",body[3],!error,p1_rf.restores);
++    if(error) {p1_rf_pending=P1_GET;p1_reg_close(&p1_rf,now,P1_REFUSED);}
++    return 1;
+ }
+ /* All sends and callbacks use Wi-Fi's single QRTR dispatcher; never sleep here. */
+ static void
+@@ -301,18 +376,20 @@
+ 			if(q->local) qrtr_lookup(q->local,q->service,0,0);
+ 		}
+ 		hakios_nas_client_open(&raphael_nas,&qrtr_ops,raphael_nas_changed,NULL);
+-		printf("raphael-sim: persistent UIM/DMS/NAS client on existing MPSS; RF/data off; NV remains RAM-only\n");
++        if(p1_rf_configured())printf("p1rf: single QRTR owner test=%u WDS=0 NV=RAM\n",p1_rf.test);
++        else printf("raphael-sim: persistent UIM/DMS/NAS client on existing MPSS; RF/data off; NV remains RAM-only\n");
+ 	}
+ 	struct raphael_sim_client *clients[]={&raphael_uim,&raphael_dms,&raphael_operator};
+ 	for(unsigned i=0;i<3;i++) if(clients[i]->pending && now>=clients[i]->deadline) {
+ 		printf("raphael-sim: service=%#x msg=%#x timed out\n",clients[i]->service,clients[i]->message);clients[i]->pending=false;
+ 	}
+ 	if(raphael_nas.answers!=raphael_nas_answers) {
+-		raphael_nas_answers=raphael_nas.answers;hakios_raphael_cellular_commit(true,&raphael_nas.state);
++		raphael_nas_answers=raphael_nas.answers;hakios_raphael_cellular_commit(raphael_nas.connected && raphael_nas.answers!=0,&raphael_nas.state);
+ 	}
+ 	if(now<raphael_sim_poll) return;raphael_sim_poll=now+1000000ull;
+ 	if(!raphael_dms.pending && raphael_dms.remote) {
+-		if((raphael_modem_mode==3 || raphael_modem_mode==5) && !raphael_lowpower_tried && now-raphael_sim_began>20000000ull) {
++        if(p1_rf.test && p1_rf_tick(now)) { /* one DMS command is now pending */ }
++		else if((raphael_modem_mode==3 || raphael_modem_mode==5) && !raphael_lowpower_tried && now-raphael_sim_began>20000000ull) {
+ 			const uint8_t body[]={1,1,0,1};raphael_lowpower_tried=true;
+ 			printf("raphael-sim: requesting OFFLINE -> LOW POWER for UIM initialization\n");
+ 			raphael_sim_request(&raphael_dms,0x2e,body,sizeof(body));
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -2139,6 +2139,7 @@
+ 
+ static bool raphael_ipa_preboot_stop(void);
+ static void ripa_qmi_stop(void);
++static void p1_rf_stop(void);
+ 
+ static bool
+ dsp_shutdown(const char *why)
+@@ -2151,6 +2152,7 @@
+ 	if (!leaving) {
+ 		hakios_lx_stop();                      /* (the driver, if it stayed up: it leaves its network and goes down in order) */
+ 		hakios_wlfw_stop(step);                /* (what the stand-in of step 15 has to say first, while there is a link) */
++		p1_rf_stop();
+ 		ripa_qmi_stop();
+ 		link_stop();
+ 	}
+@@ -3700,6 +3702,7 @@
+     struct qrtr_control gone={.command=QRTR_DEL_CLIENT,.words={QRTR_US,local}};
+     return qrtr_out_packet_mode(QRTR_DEL_CLIENT,local,qrtr_peer,QRTR_CONTROL,&gone,sizeof gone,true);
+ }
++static bool p1_rf_link_ready(void);
+ #include "hakios.raphael-sim.h"
+ 
+ /* ---- the link's thread -------------------------------------------------------------------------------- */
+@@ -5277,6 +5280,37 @@
+     if (external) lck_mtx_unlock(&qrtr_calling);
+ }
+ #include "hakios.raphael-ipa-qmi.h"
++/* Called only from the QRTR dispatcher. No host data client is created.
++ * Require the actual running transport and four volatile RMTFS snapshots. */
++static bool p1_rf_link_ready(void)
++{
++    if (!ripa_qmi.started || !ripa_qmi.published || !ripa_qmi.handshake ||
++        !ripa_qmi.init_accepted || !ripa_qmi.registered || !ripa_qmi.complete_sent ||
++        !ripa_qmi.uc_ready || !ripa_qmi.data_started || ripa_qmi.data_failed ||
++        !ripa_qmi.wan_allowed || !ripa_qmi.config_accepted || !ripa_qmi.ul_cached ||
++        !ripa_data_gsi_ready() || !hakios_ipa_data_ready() || !qrtr_peer_known ||
++        !rmtfs.granted || !rmtfs.port || !rmtfs.reads || leaving || !link_wanted ||
++        ripa_qmi.node!=qrtr_peer || ripa_qmi.peer_node!=qrtr_peer)return false;
++    for (unsigned i=0;i<4;i++)if (!rmtfs.files[i].data || !rmtfs.files[i].size)return false;
++    return true;
++}
++static void p1_rf_stop(void)
++{
++    if (!hakios_is_raphael() || current_thread()==link_thread_is || !link_runs)return;
++    /* Keep delivering messages while the existing owner returns to low
++     * power. A nonresponsive peer must not prevent the normal PAS stop. */
++    bool ext=ripa_serial_enter();
++    if (p1_rf.test!=2) { ripa_serial_exit(ext);return; }
++    p1_rf.closing=true;
++    ripa_serial_exit(ext);
++    for (unsigned i=0;i<110 && link_runs;i++) {
++        ext=ripa_serial_enter();
++        bool wait=p1_rf.phase==P1_OPENING || p1_rf.phase==P1_OBSERVE || p1_rf.phase==P1_CLOSING;
++        ripa_serial_exit(ext);
++        if (!wait)break;
++        sleep_ms(100);
++    }
++}
+ 
+ static bool
+ step_qrtr(void)

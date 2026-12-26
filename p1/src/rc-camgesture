@@ -1,0 +1,12 @@
+/redwood/bin/hello_dyn K20-P1-gesture-preview
+/redwood/bin/radio-state &
+/redwood/bin/rwtouch wait 48 swipe 0.5 0.995 0.50 0.35 290
+/redwood/bin/rwtouch wait 12
+/redwood/bin/hello_dyn K20-P1-gesture-open
+/redwood/bin/battery_test open camera://
+/redwood/bin/rwtouch wait 10
+/redwood/bin/cam-gesture
+/redwood/bin/rwtouch wait 8
+/redwood/bin/battery_test open prefs:root=DISPLAY
+/redwood/bin/rwtouch wait 12
+/redwood/bin/hello_dyn K20-P1-gesture-done

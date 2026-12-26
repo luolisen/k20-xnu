@@ -1,0 +1,63 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -2914,6 +2914,16 @@
+ 	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
+ 	uint64_t lab_pa=0;
+     int shadow=0;
++#ifndef P1_UEFI_STORE
++    p1_cut_buffer=NULL;p1_cut_armed=p1_cut_saved=p1_cut_replay=0;
++    int cut=0;
++    for(const char *p=pi.cmdline;*p;p++){
++        if((p==pi.cmdline || p[-1]==' ') && starts_with(p,"p1_cut=")){
++            if(cut || (p[7]!='1' && p[7]!='2') || (p[8] && p[8]!=' '))return 0;
++            cut=p[7]-'0';
++        }
++    }
++#endif
+     for (const char *p=pi.cmdline;*p;p++)
+         if ((p==pi.cmdline || p[-1]==' ') && starts_with(p,"p1_bus=2") && (!p[8] || p[8]==' ')) shadow++;
+     if (pi.lab_map) {
+@@ -2929,6 +2939,16 @@
+             print("P1 lab: invalid volume or memory layout\n"); return 0;
+         }
+         lab_pa=dt_pa; dt_pa+=P1_LAB_BYTES;
++#ifndef P1_UEFI_STORE
++        if(cut){
++            if(shadow!=1 || dt_pa<phys_base || dt_pa-phys_base>win_size ||
++               win_size-(dt_pa-phys_base)<P1_LAB_BYTES+RESIDENT_RD_RESERVE)return 0;
++            if(cut==1){
++                p1_cut_buffer=(uint8_t *)(uintptr_t)dt_pa;
++                dt_pa+=P1_LAB_BYTES;
++            }else p1_cut_replay=1;
++        }
++#endif
+     }
+     uint64_t dt_max = 0x10000;
+ 	uint64_t ba_pa = dt_pa + dt_max;
+@@ -3619,6 +3639,16 @@
+                 const uint8_t *d=(const uint8_t *)(uintptr_t)lab_pa;
+                 if ((shadow && p1_store.armed && p1_store.checked==p1_store.bytes && p1_store_headers(&p1_store.io,1)) ||
+                     (!shadow && p1_lab_header(d,P1_LAB_BYTES))) {
++#ifndef P1_UEFI_STORE
++                    if(shadow && p1_cut_buffer){
++                        if(!p1_cut_saved){
++                            print("P1 lab: no open journal captured, refusing export\n");
++                            write_logs(klog,klog_len);return 1;
++                        }
++                        d=p1_cut_buffer;
++                        print("P1 lab: frozen journal, RAM only, not a clean checkpoint\n");
++                    }
++#endif
+                     uint32_t crc=p1_lab_crc(d,P1_LAB_BYTES);
+                     print("P1 lab: returned HFSX bytes=%d crc=%x\n",P1_LAB_BYTES,(uint64_t)crc);
+                     p1_return_data=(const char *)d;
+@@ -3941,6 +3971,9 @@
+ 			if (busy) {
+ #ifdef P1_UEFI_STORE
+                 p1_usb_stop=1;
++#else
++                if(p1_cut_buffer && p1_store.armed && p1_store.io.tag==P1_STORE_MEMORY)
++                    p1_cut_armed=1;
+ #endif
+ 				((struct kernel_live *)(uintptr_t)running_live)->stop = 1;
+ 			}

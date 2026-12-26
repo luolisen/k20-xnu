@@ -1,0 +1,126 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -162,11 +162,22 @@
+ static CFStringRef md_key[MD_KEYS];
+ static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
+ 
++/* 20F66 registers _captureStreamListener on the derived stream object.
++ * Explicit scans are acknowledged by that stream after a settled exposure. */
++static const void *(*focus_center)(void);
++static int32_t (*focus_post)(const void *, CFStringRef, const void *, CFDictionaryRef, uint32_t);
++static CFStringRef focus_done;
++
+ static bool
+ find_functions(void)
+ {
+ 	CFStringRef *port;
+ 
++	focus_center = dlsym(RTLD_DEFAULT, "CMNotificationCenterGetDefaultLocalCenter");
++	focus_post = dlsym(RTLD_DEFAULT, "CMNotificationCenterPostNotification");
++	port = dlsym(RTLD_DEFAULT, "kFigCaptureStreamNotification_AFOperationCompleted");
++	focus_done = port ? *port : NULL;
++	if (!focus_center || !focus_post || !focus_done) say("focus: stream completion interface unavailable");
+ 	derived_create = dlsym(RTLD_DEFAULT, "CMDerivedObjectCreate");
+ 	derived_storage = dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
+ 	device_class_id = dlsym(RTLD_DEFAULT, "FigCaptureDeviceGetClassID");
+@@ -460,7 +471,8 @@
+ struct camera_settings {
+ 	float zoom;
+ 	float af_window[4];
+-	bool af_now, af_locked;
++	bool af_now, af_locked, one_shot;
++	uint64_t generation;
+ };
+ 
+ struct camera_controls {
+@@ -497,12 +509,27 @@
+ }
+ 
+ static void
+-controls_focus(struct camera_controls *c, bool lock)
++controls_focus(struct camera_controls *c, bool lock, bool single)
+ {
+ 	pthread_mutex_lock(&c->lock);
+ 	c->pending.af_locked = lock;
+ 	c->pending.af_now = !lock;
++	c->pending.one_shot = single && !lock;
++	if (++c->pending.generation == 0) c->pending.generation = 1;
+ 	pthread_mutex_unlock(&c->lock);
++}
++
++/* A newer request or a lock invalidates the old scan. Never acknowledge
++ * an autonomous contrast adjustment or an unconsumed command. */
++static bool
++controls_claim_completion(struct camera_controls *c, uint64_t generation)
++{
++	pthread_mutex_lock(&c->lock);
++	bool ok = generation && generation == c->pending.generation &&
++	    !c->pending.af_now && !c->pending.af_locked && c->pending.one_shot;
++	if (ok) c->pending.one_shot = false;
++	pthread_mutex_unlock(&c->lock);
++	return ok;
+ }
+ 
+ static double
+@@ -902,10 +929,11 @@
+ 		if (key_is(key, "AFWindowParams")) {
+ 			controls_window(&s->controls, value);
+ 		} else if (key_is(key, "LockAFNow")) {
+-			controls_focus(&s->controls, true);
++			controls_focus(&s->controls, true, false);
+ 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
+ 		    key_is(key, "PeakTrackingFocusNow")) {
+-			controls_focus(&s->controls, false);
++			controls_focus(&s->controls, false,
++			    key_is(key, "AutoFocusNow") && value == kCFBooleanTrue);
+ 		}
+ 		return 0;
+ 	}
+@@ -1630,6 +1658,7 @@
+ 	uint32_t raw_stride = front ? 3248 : 5008;
+ 	float lux = -1, cct = -1;
+ 	struct af af = { 0 };
++	uint64_t focus_request = 0;
+ #ifdef P1_CAMERA_GESTURES
+ 	int last_focus_flags = -1;
+ #endif
+@@ -1808,6 +1837,11 @@
+ 			    f->focus, raphael_saved_focus);
+ 		}
+ 		if (control.af_now) {
++			focus_request = control.one_shot && !front ? control.generation : 0;
++			if (focus_request) {
++				rear_warm_starting = false;
++				af.warm_check = false;
++			}
+ 			/* A dark exposure may have one pending sample from the previous window. */
+ 			af.measured = 0;
+ 			af.sum_sharpness = af.sum_level = 0;
+@@ -1891,6 +1925,27 @@
+ 			}
+ 		}
+ 		pthread_mutex_unlock(&s->lock);
++		/* The legacy stream path uses AFOperationCompleted. Dispatch only
++		 * for an explicit request after an exposure at the final DAC, never
++		 * under either lock. A black frame can end a scan without proving
++		 * optical focus, so AFStable remains an independent measurement. */
++		if (focus_request && feedback.valid && af.state == AF_WATCH && !af.now &&
++		    af.at == f->focus && af.at == af.target && s->running && s->graph_running &&
++		    controls_claim_completion(&s->controls, focus_request)) {
++			uint64_t request = focus_request;
++			focus_request = 0;
++			const void *center = focus_center ? focus_center() : NULL;
++			int32_t rc = center && focus_post && focus_done ?
++			    focus_post(center, focus_done, o, NULL, 0) : ERR_NOT_AVAILABLE;
++			if (rc) say("focus: completion notification error %d", rc);
++#ifdef P1_CAMERA_GESTURES
++			say("P1 AF completion: request=%llu dac=%u seq=%llu rc=%d us=%.0f",
++			    (unsigned long long)request, af.at, (unsigned long long)f->sequence, rc,
++			    camera_interval_ms(0, mach_absolute_time()) * 1000);
++#else
++			(void)request;
++#endif
++		}
+ 		uint64_t outputs_done = mach_absolute_time();
+ 		if (trace) {
+ 			if (prefetched) say("Raphael prefetch timing: sequence=%llu capture=%.2f wait=%.2f queued=%.2f ms",

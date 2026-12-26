@@ -1,0 +1,4 @@
+/redwood/bin/hello_dyn K20-P1-field
+/redwood/bin/radio-state &
+/redwood/bin/wlan-check passive &
+/redwood/bin/battery_test 5 12 &

@@ -1,0 +1,41 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -3889,6 +3889,8 @@
+     return 1;
+ }
+ 
++#include "p1-preview.inc"
++
+ static void
+ fb_command(char *cmd)
+ {
+@@ -4014,7 +4016,8 @@
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "oem read-part ")) {
+ 			fb_read_part(cmd + 14);
+-		} else if (starts_with(cmd, "oem screenshot")) {
++		} else if (str_eq(cmd, "oem screenshot") || str_eq(cmd, "oem p1-preview")) {
++			int preview = str_eq(cmd,"oem p1-preview");
+ 			/* stage the raw framebuffer; "getvar screen" gives its geometry */
+ 			if (SCREEN.base == 0) {
+ 				fb_reply("FAIL", "no display");
+@@ -4045,7 +4048,9 @@
+ 				uint64_t front = before ? (uint32_t)before : SCREEN.base;
+ 				if (front != SCREEN.base && front != SCREEN.base + 0xa00000 &&
+ 				    front != SCREEN.base + 2 * 0xa00000) break;
+-				memcpy(p1_snapshot, (const void *)(uintptr_t)front, len);
++				if (preview) {
++                    if (p1_preview(p1_snapshot,(const volatile void *)(uintptr_t)front)!=len/16) break;
++                } else memcpy(p1_snapshot, (const void *)(uintptr_t)front, len);
+ 				__asm__ volatile("dsb sy" ::: "memory");
+ 				if (!at) { stable = 1; break; }
+ 				flush_dcache(at, at + 8);
+@@ -4061,7 +4066,7 @@
+ 				return;
+ 			}
+ 			staged_data = (const char *)p1_snapshot;
+-			staged_len = len;
++			staged_len = preview ? len / 16 : len;
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd,"oem p1data ")) {
+             staged_data=NULL; staged_len=0;

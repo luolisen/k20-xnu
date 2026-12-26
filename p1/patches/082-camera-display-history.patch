@@ -1,0 +1,22 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1192,6 +1192,9 @@
+ #include <notify.h>
+ #include "camera-inspect.inc"
+ #endif
++#ifdef P1_CAMERA_QUEUE
++#include "camera-queue.inc"
++#endif
+ 
+ #ifdef P1_CAMERA_LATENCY
+ static inline double
+@@ -1804,6 +1807,9 @@
+ 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+ 
+ 	pthread_setname_np("hakios-camera");
++#ifdef P1_CAMERA_QUEUE
++    if (complete_frame && !front) pthread_once(&p1_sink_once,p1_sink_install);
++#endif
+ #ifdef P1_CAMERA_CPU
+     if (complete_frame && !front) {
+         unsigned before = (unsigned)qos_class_self();

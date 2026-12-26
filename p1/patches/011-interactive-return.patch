@@ -1,0 +1,23 @@
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -545,6 +545,7 @@
+ 		hakios_raphael_front_stop();
+ 		hakios_wifi_stop();
+ 		hakios_adsp_stop();
++		hakios_mpss_stop();
+ 		loader_return();
+ 	}
+ next_poll:
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -2366,7 +2366,9 @@
+ 		 * the kernel does it too, but whether that counts from another core is not known.
+ 		 * After that a kernel that neither returns nor hangs visibly meets the watchdog.
+ 		 */
+-		if (wdt_armed && seconds_since(last_pet) >= 5 && seconds_since(started) < budget + 60) {
++		if (wdt_armed && seconds_since(last_pet) >= 5 &&
++		    ((budget == 0 && live != NULL && seconds_since(last_beat_at) < SILENCE_SECONDS) ||
++		    seconds_since(started) < budget + 60)) {
+ 			wdt_pet();
+ 			last_pet = READ_SYSREG(CNTVCT_EL0);
+ 		}

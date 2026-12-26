@@ -1,0 +1,30 @@
+--- a/kernel/bsd/dev/hakios.input.c
++++ b/kernel/bsd/dev/hakios.input.c
+@@ -249,18 +249,24 @@
+ void
+ hakios_input_init(void)
+ {
+-	uint32_t guarded = 0, write = 1, camera = 0, trace = 0;
++	uint32_t guarded = 0, write = 1, camera = 0, trace = 0, join = 0;
+ 	char mounted[64] = {0};
++	/* The account panel needs the physical takeover latch independently
++	 * of touch timing. In mode 2 there must be no touch trace argument,
++	 * including an explicit zero. Keep mode 1 for latency diagnostics. */
++	bool tracing = PE_parse_boot_argn("touch_lat", &trace, sizeof(trace));
+ 	if (hakios_is_raphael() &&
+-	    PE_parse_boot_argn("p1_ui_guard", &guarded, sizeof(guarded)) && guarded == 1 &&
++	    PE_parse_boot_argn("p1_ui_guard", &guarded, sizeof(guarded)) &&
++	    ((guarded == 1 && tracing && trace == 1) ||
++	    (guarded == 2 && !tracing && PE_parse_boot_argn("p1_join", &join, sizeof(join)) && join == 1)) &&
+ 	    PE_parse_boot_argn("cam", &camera, sizeof(camera)) && camera == 5 &&
+-	    PE_parse_boot_argn("touch_lat", &trace, sizeof(trace)) && trace == 1 &&
+ 	    PE_parse_boot_argn("ufs_write", &write, sizeof(write)) && write == 0 &&
+ 	    !PE_parse_boot_argn("var_hfs", mounted, sizeof(mounted)-1) &&
+ 	    !PE_parse_boot_argn("p1_bus", mounted, sizeof(mounted)-1)) {
+ 		lck_mtx_lock(&touch_lock);
+ 		p1_owner.state = 0;
+ 		lck_mtx_unlock(&touch_lock);
++		if (guarded == 2) hakios_tl("p1ui-owner: touch tracing off\n");
+ 		hakios_tl("p1ui-owner: guarded RAM input ready\n");
+ 	}
+ 	int major = cdevsw_add(-1, &touch_cdevsw);

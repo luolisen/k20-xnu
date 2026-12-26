@@ -1,0 +1,224 @@
+diff --git a/tools/check-wifi-dms.py b/tools/check-wifi-dms.py
+index a1d4388..00324b8 100644
+--- a/tools/check-wifi-dms.py
++++ b/tools/check-wifi-dms.py
+@@ -65,7 +65,11 @@ int main(void) {
+ with tempfile.TemporaryDirectory(prefix='wifi-dms-') as tmp:
+     path = Path(tmp)
+     (path / 'check.c').write_text(code)
++    # Only expose the two driver headers. Never shadow host sys/cdefs.h.
++    (path / 'sys').mkdir()
++    for n in ('hakios.qmi.h','hakios.qrtr.h'):
++        (path / 'sys' / n).write_bytes((root / 'kernel/bsd/sys' / n).read_bytes())
+     subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-pthread',
+-                    '-I' + str(root / 'xnu/files/bsd'), str(path / 'check.c'),
++                    '-I' + str(path), str(path / 'check.c'),
+                     str(root / 'xnu/files/bsd/dev/hakios.qmi.c'), '-o', str(path / 'check')], check=True)
+     subprocess.run([str(path / 'check')], check=True)
+diff --git a/tools/check-wifi-dump.py b/tools/check-wifi-dump.py
+index 70e06f7..ef87db5 100644
+--- a/tools/check-wifi-dump.py
++++ b/tools/check-wifi-dump.py
+@@ -16,6 +16,7 @@ code = r'''
+ #include <stdlib.h>
+ #include <string.h>
+ typedef uintptr_t vm_offset_t;
++#define strnstr test_strnstr
+ static char *strnstr(const char *text,const char *needle,size_t limit) {
+  size_t size=strlen(needle);if(!size)return (char*)text;
+  for(size_t at=0;at+size<=limit&&text[at];at++)if(!memcmp(text+at,needle,size))return (char*)text+at;
+diff --git a/tools/check-wifi-proxy.py b/tools/check-wifi-proxy.py
+index b38da88..4a5ffbd 100644
+--- a/tools/check-wifi-proxy.py
++++ b/tools/check-wifi-proxy.py
+@@ -6,7 +6,7 @@ import subprocess
+ import tempfile
+ s = (Path(__file__).resolve().parents[1] / 'xnu/files/bsd/dev/hakios.wifi.c').read_text()
+ decls = s[s.index('struct cmd_db_slave {'):s.index('static const struct cmd_db_header *cmd_db;')]
+-f = '\n'.join(re.search(r'static bool\n'+n+r'\(.*?\n\}', s, re.S)[0] for n in ('wifi_rpmh_write','mpss_proxy')) + '\n' + s[s.index('static bool icnss_rails_touched;'):s.index('static struct { uint64_t address; uint32_t size, owners; } icnss_regions')]
++f = '\n'.join(re.search(r'static bool\n'+n+r'\(.*?\n\}', s, re.S)[0] for n in ('wifi_rpmh_write_unlocked','wifi_rpmh_write','mpss_proxy')) + '\n' + s[s.index('static bool icnss_rails_touched;'):s.index('static struct { uint64_t address; uint32_t size, owners; } icnss_regions')]
+ code = r'''
+ #include <assert.h>
+ #include <stdbool.h>
+@@ -14,7 +14,16 @@ code = r'''
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <string.h>
++#ifndef __offsetof
+ #define __offsetof offsetof
++#endif
++static bool audio_proxy_active,mpss_proxy_held,mpss_proxy_release_tried,raphael_rpmh_faulted;
++#include "hakios.raphael-bt-power.h"
++static unsigned raphael_bt_power_mask;
++static int rpmh_lock, rpmh_held;
++static void lck_mtx_lock(int *lock) { assert(lock==&rpmh_lock && !rpmh_held++); }
++static void lck_mtx_unlock(int *lock) { assert(lock==&rpmh_lock && rpmh_held--==1); }
++
+ #define CMD_DB_SIZE 131072u
+ #define RSC_TCS(n) (0xd00 + 672 * (n))
+ #define TCS_STATUS 0x18
+@@ -114,6 +123,14 @@ int main(void) {
+     assert(!icnss_power(true)&&icnss_rails_touched&&icnss_qdss_touched&&clock_on==1);
+     assert(!icnss_power(false)&&!icnss_rails_touched&&icnss_qdss_touched&&clock_off==1);
+     clock_complete=true;assert(icnss_power(false)&&!icnss_qdss_touched&&clock_off==2);
++    reset(); raphael_bt_power_mask=7;
++    assert(icnss_power(true) && !rpmh_held);
++    assert(regs[(RSC_TCS(1)+TCS_COMMAND(12)+8)/4]==3312);
++    assert(icnss_power(false) && !rpmh_held);
++    for(unsigned i=0;i<5;i++) assert(regs[(RSC_TCS(1)+TCS_COMMAND(i)+8)/4]==(i==0||i==2||i==3));
++    raphael_bt_power_mask=0;
++    reset(); raphael_rpmh_faulted=true;
++    assert(!mpss_proxy() && !writes && !rpmh_held); raphael_rpmh_faulted=false;
+     unsigned before=writes;assert(!wifi_rpmh_write(NULL,NULL,0)&&!wifi_rpmh_write(NULL,NULL,17)&&writes==before);
+     puts("PASS: MPSS proxy, five WLAN rails, QDSS on/off, missing resources, busy TCS, timeout and failed-vote cleanup");
+ }
+@@ -121,5 +138,5 @@ int main(void) {
+ with tempfile.TemporaryDirectory(prefix='wifi-proxy-') as tmp:
+     p = Path(tmp)
+     (p / 'check.c').write_text(code)
+-    subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', str(p / 'check.c'), '-o', str(p / 'check')], check=True)
++    subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-I',str(Path(__file__).resolve().parents[1]/'kernel/bsd/dev'), str(p / 'check.c'), '-o', str(p / 'check')], check=True)
+     subprocess.run([str(p / 'check')], check=True)
+diff --git a/tools/check-wifi-qrtr.py b/tools/check-wifi-qrtr.py
+index 15444ee..00d9073 100644
+--- a/tools/check-wifi-qrtr.py
++++ b/tools/check-wifi-qrtr.py
+@@ -15,6 +15,14 @@ code=r'''
+ #include <stdio.h>
+ #include <string.h>
+ #define bzero(p,n) memset(p,0,n)
++#include "raphael_bb_transport.h"
++static uint64_t now_us(void) { static unsigned t;return ++t; }
++static bool hakios_is_raphael(void) { return true; }
++static bool raphael_baseband_enabled(void) { return true; }
++static unsigned reserved_count;
++static bool raphael_baseband_qrtr(uint32_t p,uint32_t n,uint32_t src,const void *msg,uint32_t len) {
++ assert(p==RBB_PORT_FIRST && n==0 && src==85 && msg && len==1);reserved_count++;return true;
++}
+ typedef void (*hakios_qrtr_receive_t)(void*,uint32_t,uint32_t,const void*,size_t);
+ '''+structs+r'''
+ struct hakios_qrtr_port { uint32_t number;hakios_qrtr_receive_t receive;void *context; } qrtr_ports[16];
+@@ -43,6 +51,7 @@ int main(void) {
+  *h=(struct qrtr_header){.version=1,.type=QRTR_DATA,.from_node=0,.from_port=85,.size=1,.to_node=1,.to_port=123};packet[32]=0x42;
+  qrtr_ports[0]=(struct hakios_qrtr_port){.number=123,.receive=receive,.context=&callbacks};
+  qrtr_input(packet,33);assert(callbacks==1&&qrtr_peer_known&&qrtr_peer==0);
++ h->to_port=RBB_PORT_FIRST;qrtr_input(packet,33);assert(reserved_count==1&&callbacks==1);
+  h->from_node=7;h->to_port=999;qrtr_input(packet,33);assert(qrtr_peer==0&&qrtr_peer_known&&callbacks==1);
+  h->from_node=0;h->to_port=QRTR_CONTROL;qrtr_input(packet,33);assert(controls==0);
+  h->size=4;packet[32]=QRTR_BYE;qrtr_input(packet,36);assert(controls==1);
+@@ -71,5 +80,5 @@ int main(void) {
+ '''
+ with tempfile.TemporaryDirectory(prefix='wifi-qrtr-') as tmp:
+  p=Path(tmp);(p/'check.c').write_text(code)
+- subprocess.run(['cc','-std=gnu11','-O1','-g','-fsanitize=address,undefined',str(p/'check.c'),'-o',str(p/'check')],check=True)
++ subprocess.run(['cc','-std=gnu11','-O1','-g','-fsanitize=address,undefined','-I',str(Path(__file__).resolve().parents[1]/'kernel/bsd/dev'),str(p/'check.c'),'-o',str(p/'check')],check=True)
+  subprocess.run([str(p/'check')],check=True)
+diff --git a/tools/check-wifi-recovery.py b/tools/check-wifi-recovery.py
+index ae931f2..4d49693 100644
+--- a/tools/check-wifi-recovery.py
++++ b/tools/check-wifi-recovery.py
+@@ -27,8 +27,14 @@ static const struct cmd_db_entry *rpmh_resource(const char *s, unsigned n) {
+     static const struct cmd_db_entry entry={0x40000};
+     assert(n==0 && s); return resource_ok ? &entry : NULL;
+ }
+-static bool wifi_rpmh_write(const uint32_t *a, const uint32_t *v, unsigned n) {
+-    assert(a && v && (n==5 || n==15)); return rails_ok;
++
++#include "hakios.raphael-bt-power.h"
++static unsigned raphael_bt_power_mask;
++static int rpmh_lock, rpmh_held;
++static void lck_mtx_lock(int *lock) { assert(lock==&rpmh_lock && !rpmh_held++); }
++static void lck_mtx_unlock(int *lock) { assert(lock==&rpmh_lock && rpmh_held--==1); }
++static bool wifi_rpmh_write_unlocked(const uint32_t *a, const uint32_t *v, unsigned n) {
++    assert(rpmh_held==1 && a && v && (n==5 || n==15)); return rails_ok;
+ }
+ static bool mailbox_send(const char *s) { assert(strstr(s,"qdss")); return clock_ok; }
+ static bool hakios_is_raphael(void) { return raphael; }
+@@ -93,5 +99,5 @@ with tempfile.TemporaryDirectory(prefix='wifi-recovery-') as tmp:
+     path=Path(tmp)
+     (path/'test.c').write_text(code)
+     subprocess.run(['cc','-std=gnu11','-O1','-g','-fsanitize=address,undefined',
+-                    '-fno-sanitize-recover=all',str(path/'test.c'),'-o',str(path/'test')],check=True)
++                    '-fno-sanitize-recover=all','-I',str(Path(__file__).resolve().parents[1]/'kernel/bsd/dev'),str(path/'test.c'),'-o',str(path/'test')],check=True)
+     subprocess.run([str(path/'test')],check=True)
+diff --git a/tools/check-wifi-tftp.py b/tools/check-wifi-tftp.py
+index 0309b0d..87a027a 100644
+--- a/tools/check-wifi-tftp.py
++++ b/tools/check-wifi-tftp.py
+@@ -4,7 +4,7 @@ from pathlib import Path
+ import subprocess
+ import tempfile
+ s=(Path(__file__).resolve().parents[1]/'xnu/files/bsd/dev/hakios.wifi.c').read_text()
+-f=s[s.index('/* Firmware transfer over QRTR,'):s.index('/* Native diagfwd_socket:')]
++f=s[s.index('#include "hakios.raphael-mcfg-files.h"'):s.index('/* Native diagfwd_socket:')]
+ code=r'''
+ #include <assert.h>
+ #include <stdbool.h>
+@@ -12,7 +12,11 @@ code=r'''
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifndef __unused
+ #define __unused __attribute__((unused))
++#endif
++static uint64_t tick;
++static uint64_t now_us(void) {return tick;}
+ #define Z_WAITOK 0
+ #define QRTR_NEW_SERVER 4
+ #define QRTR_CONTROL UINT32_MAX
+@@ -88,20 +92,28 @@ int main(void) {
+     rrq("readwrite/server_check.txt");request[1]=2;request_send();assert(packets==1&&output[0][1]==4&&output[0][3]==0);reset_output();
+     uint8_t check[]={0,3,0,1,'t','e','s','t'};
+     tftp_data(reader(),0,120,check,sizeof(check));assert(packets==1&&output[0][1]==4&&output[0][3]==1);reset_output();
+-    assert(tftp_check_exists&&tftp_check_size==4&&!memcmp(tftp_check,"test",4));
++    struct tftp_ram_file *checkfile=&tftp_ram_files[0];
++    assert(checkfile->exists&&checkfile->size==4&&!memcmp(checkfile->data,"test",4));
+     rrq("/readwrite/server_check.txt");request_send();assert(packets==1&&output_size[0]==8&&!memcmp(output[0]+4,"test",4));ack(1);reset_output();
+     rrq("/readwrite/server_check.txt");request[1]=2;option("blksize","8");option("wsize","10");option("tsize","16");request_send();
+     assert(reader()->writing&&reader()->window==1);reset_output();
+     uint8_t block[]={0,3,0,1,1,2,3,4,5,6,7,8};
+-    tftp_data(reader(),0,120,block,sizeof(block));tftp_data(reader(),0,120,block,sizeof(block));assert(tftp_check_size==8);reset_output();
+-    block[3]=2;tftp_data(reader(),0,120,block,sizeof(block));assert(tftp_check_size==16);reset_output();
+-    block[3]=3;tftp_data(reader(),0,120,block,4);assert(tftp_check_exists&&tftp_check_size==16);reset_output();
+-    rrq("/readwrite/server_check.txt");request[1]=2;option("tsize","4097");request_send();error(8);
+-    rrq("/readwrite/server_check.txt");request[1]=2;option("seek","1");request_send();error(8);
++    tftp_data(reader(),0,120,block,sizeof(block));tftp_data(reader(),0,120,block,sizeof(block));assert(reader()->size==8&&checkfile->size==4&&checkfile->writing);reset_output();
++    block[3]=2;tftp_data(reader(),0,120,block,sizeof(block));assert(reader()->size==16&&checkfile->size==4&&checkfile->writing);reset_output();
++    block[3]=3;tftp_data(reader(),0,120,block,4);assert(checkfile->exists&&checkfile->size==16&&!checkfile->writing);reset_output();
++    rrq("/readwrite/server_check.txt");request[1]=2;option("tsize","65537");request_send();error(8);
++    rrq("/readwrite/server_check.txt");request[1]=2;option("seek","65537");request_send();error(8);
+     rrq("/readwrite/server_check.txt");request[1]=2;option("rsize","1");request_send();error(8);
+-    rrq("/readwrite/server_check.txt");request[1]=2;option("blksize","7680");request_send();reset_output();
++    rrq("/readwrite/server_check.txt");request[1]=2;option("blksize","7680");option("seek","61440");request_send();reset_output();
+     uint8_t too_big[4101]={0,3,0,1};tftp_data(reader(),0,120,too_big,sizeof(too_big));error(3);
+     rrq("/readwrite/other.txt");request[1]=2;request_send();error(2);
++    assert(checkfile->size==16&&!checkfile->writing);
++    rrq("readwrite/mcfg.tmp");request[1]=2;request_send();reset_output();
++    assert(tftp_ram_files[1].writing);tick=30000001;tftp_expire();
++    assert(!tftp_ram_files[1].writing&&!tftp_ram_files[1].exists);
++    rrq("readwrite/mcfg.tmp");request[1]=2;request_send();reset_output();
++    tftp_data(reader(),0,120,check,sizeof(check));reset_output();
++    assert(tftp_ram_files[1].exists&&tftp_ram_files[1].size==4&&checkfile->size==16);
+     puts("PASS: TFTP reads, RAM-only server_check writes, duplicate DATA, windows, partial reads, EOF, path allowlist, malformed/overflow options, failed sends and wrong peers");
+ }
+ '''
+@@ -109,5 +121,5 @@ int main(void) {
+ code=code.replace('unsigned used; void *context;', 'unsigned used; unsigned number; void *context;').replace('ports[i].used=1;ports[i].context', 'ports[i].used=1;ports[i].number=i+16384;ports[i].context')
+ with tempfile.TemporaryDirectory(prefix='wifi-tftp-') as tmp:
+  p=Path(tmp);(p/'check.c').write_text(code)
+- subprocess.run(['cc','-std=gnu11','-O1','-g','-fsanitize=address,undefined',str(p/'check.c'),'-o',str(p/'check')],check=True)
++ subprocess.run(['cc','-std=gnu11','-O1','-g','-fsanitize=address,undefined','-I',str(Path(__file__).resolve().parents[1]/'kernel/bsd/dev'),str(p/'check.c'),'-o',str(p/'check')],check=True)
+  subprocess.run([str(p/'check')],check=True)
+diff --git a/wifi/lx/src/lx_80211.c b/wifi/lx/src/lx_80211.c
+index 4b8baba..1d7d373 100644
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -1387,6 +1387,8 @@ sae_authenticate(struct lx_radio *radio, const struct hakios_sta_join *what)
+ 		if (lx_sae_confirm(s, bytes, &n) || !sae_send(radio, 2, 0, bytes, n)) { error = EIO; break; }
+ 		n = sae_wait(radio, received);
+ 		if (n < 4 || received[0] != 2 || received[1]) continue;
++		/* As in the commit exchange, a temporary refusal is retryable. */
++		if (received[2] == 30 && !received[3]) { error = EBUSY; break; }
+ 		error = received[2] || received[3] || lx_sae_accept_confirm(s, received + 4, n - 4, radio->wpa.pmk, radio->pmkid) ? EAUTH : 0;
+ 		break;
+ 	}

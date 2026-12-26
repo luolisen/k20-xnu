@@ -1,0 +1,35 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -119,9 +119,9 @@
+ static bool p1_paired,p1_pair_ready;
+ /* One SLPI owner. The shutdown path may request a protocol drain before
+  * interrupting a stalled transport; it never sends SSC commands itself. */
+-static bool p1_continuous;
++static bool p1_continuous,p1_store_motion;
+ static uint32_t p1_service_phase;
+-enum { P1_PREPARING, P1_SERVING, P1_DRAINING, P1_DRAINED };
++enum { P1_PREPARING, P1_SERVING, P1_DRAINING, P1_DRAINED, P1_CANCELLED };
+ static uint32_t p1_audio_match,p1_audio_context;
+ #define p1_sensor_edge true
+ #else
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1065,6 +1065,18 @@
+ 
+ static struct raphael_power_state raphael_camera_power;
+ #include "p1-codec-vote.inc"
++/* The sensor edge must use the same camera, microphone and storage
++ * validation as the codec. Never admit the instrumented AV workload. */
++bool hakios_raphael_store_av(void);
++bool
++hakios_raphael_store_av(void)
++{
++    uint32_t mode=0;
++    char volume[32]={0};
++    return PE_parse_boot_argn("p1_av",&mode,sizeof(mode)) && mode==2 &&
++        PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) &&
++        !strcmp(volume,"ufs_darwin_data") && p1_av_profile();
++}
+ static uint32_t raphael_camera_power_address[4];
+ 
+ static bool

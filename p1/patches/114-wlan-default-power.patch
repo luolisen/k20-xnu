@@ -1,0 +1,22 @@
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -1216,13 +1216,13 @@
+ 	memcpy(vif->bss_conf.addr, hw->wiphy->perm_addr, ETH_ALEN);
+ 	vif->bss_conf.vif = vif;
+ #ifdef CONFIG_ATH10K_SNOC
+-	/* mac80211 link.c sets INT_MIN before add_interface(). A zeroed
+-	 * value is an explicit 0 dBm pdev limit on BOTH bands. This RAM
+-	 * comparison makes no power request of its own. VDEV_START, BDF,
+-	 * regulatory channel settings and firmware protection stay intact. */
++	/* Follow mac80211 link.c. kzalloc's zero is a real 0 dBm PDEV
++	 * limit on both bands, even if no user configured one. Leave the
++	 * channel rules, board data and power limits to ath10k/firmware. */
+ 	_Static_assert(sizeof(vif->bss_conf.txpower) == sizeof(int), "mac80211 power ABI");
+-	if (radio->p1_trace && lx_os_option("wifi_tx_auto") == 1)
+-		vif->bss_conf.txpower = INT_MIN;
++	vif->bss_conf.txpower = INT_MIN;
++	if (radio->p1_trace)
++		lx_tell("P1txinit: unconfigured=1\n");
+ #endif
+ 	vif->bss_conf.bssid = no_network;	/* (the driver compares every beacon's sender with it) */
+ 	vif->link_conf[0] = &vif->bss_conf;

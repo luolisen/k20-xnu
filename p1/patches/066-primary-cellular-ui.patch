@@ -1,0 +1,100 @@
+--- a/userland/src/inject_sb.c
++++ b/userland/src/inject_sb.c
+@@ -276,6 +276,10 @@
+ static void (*original_update_signal_item)(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter);
+ static id cellular_aggregator;
+ static int cellular_last_bars = -2, cellular_said;
++/* Learn the primary items from the no-argument primary updaters. The other
++ * SIM gets its original values, even if the physical primary card is SIM2. */
++static long p1_signal_item=-1,p1_service_item=-1;
++static int p1_primary_refresh;
+ 
+ /* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
+ struct block_layout {
+@@ -300,10 +304,15 @@
+ 		say("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
+ 		    item, data, (void *)sim, getter, setter, up, registered, bars, dbm);
+ 	}
++	if (p1_primary_refresh==1 && p1_signal_item<0 && item>=0) {
++		p1_signal_item=item;
++		say("p1cell: primary signal item=%ld\n",item);
++	}
++	if (p1_signal_item<0 || item!=p1_signal_item)return;
+ 	/* Only NAS registration and an in-range live sample may supply bars.
+ 	 * Leave the original no-service/searching UI alone. A working QRTR
+ 	 * transport by itself says nothing about cellular coverage. */
+-	if (up != 1 || registered != 1 || bars < 0 || bars > 4) {
++	if (up != 1 || registered != 1 || bars < 1 || bars > 4 || dbm < -150 || dbm > -30) {
+ 		cellular_last_bars = -2;
+ 		return;
+ 	}
+@@ -339,10 +348,18 @@
+ 	if (original_update_service_item) {
+ 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
+ 	}
+-	sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
++	if (p1_primary_refresh==2 && p1_service_item<0 && item>=0) {
++		p1_service_item=item;
++		say("p1cell: primary service item=%ld\n",item);
++	}
++	if (p1_service_item<0 || item!=p1_service_item)return;
++	if (sysctlbyname("kern.hakios.cellular_operator",name,&size,NULL,0) || !size || size>=sizeof name ||
++	    sysctl_int("kern.hakios.cellular_up")!=1 || registered!=1) {
++		shown[0]=0;return;
++	}
+ 	if (said++ < 4) {
+ 		say("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
+-		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);
++		    "setter %p; name present %d\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, !!name[0]);
+ 	}
+ 	if (registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
+ 		CFStringRef string = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+@@ -352,7 +369,7 @@
+ 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+ 			if (strcmp(shown, name) != 0) {
+ 				snprintf(shown, sizeof(shown), "%s", name);
+-				say("hakios: cellular: service \"%s\" shown (item %ld)\n", name, item);
++				say("p1cell: serving name committed item=%ld\n",item);
+ 			}
+ 			CFRelease(string);
+ 		}
+@@ -381,7 +398,8 @@
+ 		said_modes |= 1u << mode;
+ 		say("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
+ 	}
+-	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
++	if (cellular && sysctl_int("kern.hakios.cellular_registered")==1 &&
++	    sysctl_int("kern.hakios.cellular_bars")>0 && mode != cellular_active_mode) {
+ 		wanted = cellular_active_mode;
+ 	}
+ 	original_set_signal_mode(self, sel, wanted);
+@@ -471,16 +489,23 @@
+ 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+ 	dispatch_source_set_event_handler(timer, ^{
+ 		static int last_registered = -2, last_bars = -2;
++		static char previous[64];
++		char service[64]={0};size_t n=sizeof(service)-1;
+ 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+-
+-		if ((registered != last_registered || bars != last_bars) && cellular_aggregator != nil) {
+-			SEL update = sel_registerName("_updateSignalStrengthItem");
+-
++		if (registered==1 && sysctlbyname("kern.hakios.cellular_operator",service,&n,NULL,0))service[0]=0;
++		if ((registered != last_registered || bars != last_bars || strcmp(previous,service)) && cellular_aggregator != nil) {
++			bool network_changed=registered!=last_registered || strcmp(previous,service);
+ 			last_registered = registered;
+ 			last_bars = bars;
+-			if (class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
++			memcpy(previous,service,sizeof previous);
++			for (int kind=1;kind<=(network_changed?2:1);kind++) {
++				SEL update=sel_registerName(kind==1?"_updateSignalStrengthItem":"_updateServiceItem");
++				Method m=class_getInstanceMethod(object_getClass(cellular_aggregator),update);
++				if(!m || method_getNumberOfArguments(m)!=2 || method_getTypeEncoding(m)[0]!='v')continue;
++				p1_primary_refresh=kind;
+ 				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
+-				say("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
++				p1_primary_refresh=0;
++				say("p1cell: refresh kind=%d registered=%d bars=%d carrier=%d\n",kind,registered,bars,!!service[0]);
+ 			}
+ 		}
+ 	});

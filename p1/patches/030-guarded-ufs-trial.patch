@@ -1,0 +1,50 @@
+--- a/kernel/bsd/dev/hakios.ufs.c
++++ b/kernel/bsd/dev/hakios.ufs.c
+@@ -1803,8 +1803,14 @@
+                 !PE_parse_boot_argn("p1_sectors",&sectors,sizeof(sectors)) ||
+                 sectors!=((capacity-(8ULL<<18)-(16ULL<<8))&~255ULL)) return;
+             tag=check==2?0x53523150u:0x46523150u;
++        } else if (check==4) {
++            /* One recovery-verified, offline, bounded 512 MiB test file.
++             * Distinct from the unbounded physical disk and the RAM bus. */
++            uint64_t limit=0;
++            if (!PE_parse_boot_argn("p1_sectors",&limit,sizeof(limit)) || limit!=sectors) return;
++            tag=0x54463150u;
+         } else if (check!=1) return;
+-        if (!PE_parse_boot_argn("p1_md",&md,sizeof(md)) || md!=(check==3?0u:1u) ||
++        if (!PE_parse_boot_argn("p1_md",&md,sizeof(md)) || md!=((check==3 || check==4)?0u:1u) ||
+ 		    !PE_parse_boot_argn("ufs_write",&wr,sizeof(wr)) || wr ||
+ 		    !offered || offered!=ufs_parts || ufs_page->write_first ||
+ 		    ufs_page->write_caps!=BLOCK_CAN_FAST || ufs_buffer_size!=(4u<<20)) return;
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -2991,7 +2991,7 @@
+ 		}
+ 		if (starts_with(c,"p1_bus=") && (c==pi.cmdline || c[-1]==' ')) {
+ #ifdef P1_UEFI_STORE
+-            if (p1_bus_requested || c[7]!='3' || (c[8] && c[8]!=' ')) return 0;
++            if (p1_bus_requested || c[7]!='0'+P1_STORE_BUS || (c[8] && c[8]!=' ')) return 0;
+ #else
+             if (p1_bus_requested || (c[7]!='1' && c[7]!='2') || (c[8] && c[8]!=' ')) return 0;
+ #endif
+@@ -3018,7 +3018,7 @@
+ 		block_start();
+ 	}
+ #ifdef P1_UEFI_STORE
+-    if (p1_bus_requested!=3 || lab_pa || shadow || ufs_requested!=2 || block_write_requested ||
++    if (p1_bus_requested!=P1_STORE_BUS || lab_pa || shadow || ufs_requested!=2 || block_write_requested ||
+         hc_requested || !p1_media_publish()) {
+         print("P1 store: data publication refused\n");return 0;
+     }
+@@ -4244,7 +4244,11 @@
+ 	}
+ 	print("platform %s\n", PLAT->name);
+ 	#ifdef P1_UEFI_STORE
++#ifdef P1_GUARDED_FILE
++    print("P1 file: one-use offline test, no installed slot\n");
++#else
+     print("P1 local: bound system slot, isolated HFSX only\n");
++#endif
+ #else
+     print("P1 RAM: XNUP, no recovery, no block writes\n");
+ #endif

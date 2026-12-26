@@ -1,0 +1,112 @@
+--- a/wifi/lx/patches/include-net-cfg80211.h.patch
++++ b/wifi/lx/patches/include-net-cfg80211.h.patch
+@@ -37,3 +37,25 @@
+  }
+  
+  static __inline int
++--- a/sys/compat/linuxkpi/common/include/net/cfg80211.h
+++++ b/sys/compat/linuxkpi/common/include/net/cfg80211.h
++@@ -1762,11 +1762,18 @@
++ 	return (NULL);
++ }
++ 
+++#ifdef CONFIG_ATH10K_SNOC
+++void lx_ath_apply_custom(struct wiphy *, const struct linuxkpi_ieee80211_regdomain *);
+++#endif
++ static __inline void
++ wiphy_apply_custom_regulatory(struct wiphy *wiphy,
++     const struct linuxkpi_ieee80211_regdomain *regd)
++ {
++-	TODO();
+++#ifdef CONFIG_ATH10K_SNOC
+++	lx_ath_apply_custom(wiphy, regd);
+++#else
+++	TODO();
+++#endif
++ }
++ 
++ static __inline char *
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -301,6 +301,81 @@
+ 
+ /* ---- the regulatory domain ------------------------------------------------------------------------ */
+ 
++#ifdef CONFIG_ATH10K_SNOC
++/*
++ * ath_regd_init_wiphy() supplies its fallback before ieee80211_register_hw().
++ * The later self-managed path is too late for this driver. Consume the
++ * borrowed rules synchronously and leave wiphy->regd for regulatory_hint().
++ * Only support the ath table's fixed-width 2/5 GHz station rules. Enforce a
++ * complete 20 MHz footprint, including the edges of the 2.4 GHz band.
++ */
++static void
++lx_ath_channel(struct linuxkpi_ieee80211_channel *ch, const struct linuxkpi_ieee80211_regdomain *regd)
++{
++	const int64_t khz = (int64_t)ch->center_freq * 1000;
++	const uint32_t supported = NL80211_RRF_NO_IR | NL80211_RRF_DFS | NL80211_RRF_NO_OFDM |
++	    NL80211_RRF_NO_OUTDOOR | NL80211_RRF_NO_HT40 | NL80211_RRF_NO_80MHZ | NL80211_RRF_NO_160MHZ;
++	bool found = false;
++
++	for (int i = 0; regd && i < regd->n_reg_rules; ++i) {
++		const struct ieee80211_reg_rule *r = &regd->reg_rules[i];
++		const int bw = r->freq_range.max_bandwidth_khz;
++		const uint32_t f = r->flags;
++
++		if (r->freq_range.start_freq_khz > khz - 10000 || r->freq_range.end_freq_khz < khz + 10000)
++			continue;
++		/* No CCK-only scan mode here. Do not advertise such a channel. */
++		if (f & NL80211_RRF_NO_OFDM) ch->flags |= IEEE80211_CHAN_NO_OFDM;
++		if (f & NL80211_RRF_NO_IR) ch->flags |= IEEE80211_CHAN_NO_IR;
++		if (f & NL80211_RRF_DFS) ch->flags |= IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR;
++		if (f & NL80211_RRF_NO_OUTDOOR) ch->flags |= IEEE80211_CHAN_INDOOR_ONLY;
++		if (bw < 40000 || (f & NL80211_RRF_NO_HT40MINUS)) ch->flags |= IEEE80211_CHAN_NO_HT40MINUS;
++		if (bw < 40000 || (f & NL80211_RRF_NO_HT40PLUS)) ch->flags |= IEEE80211_CHAN_NO_HT40PLUS;
++		if (bw < 80000 || (f & NL80211_RRF_NO_80MHZ)) ch->flags |= IEEE80211_CHAN_NO_80MHZ;
++		if (bw < 160000 || (f & NL80211_RRF_NO_160MHZ)) ch->flags |= IEEE80211_CHAN_NO_160MHZ;
++		if ((f & ~supported) || bw < 20000 || r->power_rule.max_eirp < 0 ||
++		    r->power_rule.max_eirp / 100 > 63 || r->power_rule.max_antenna_gain < 0 ||
++		    (ch->flags & IEEE80211_CHAN_NO_OFDM)) {
++			ch->flags |= IEEE80211_CHAN_DISABLED;
++			continue;
++		}
++		const int limit = r->power_rule.max_eirp / 100;
++		const int gain = r->power_rule.max_antenna_gain / 100;
++		if (!found || limit < ch->max_reg_power) ch->max_reg_power = limit;
++		if (limit < ch->max_power) ch->max_power = limit;
++		if (gain < ch->max_antenna_gain) ch->max_antenna_gain = gain;
++		found = true;
++	}
++	if (!found) ch->flags |= IEEE80211_CHAN_DISABLED;
++	ch->orig_flags = ch->flags;
++	ch->orig_mpwr = ch->max_power;
++}
++
++void
++lx_ath_apply_custom(struct wiphy *wiphy, const struct linuxkpi_ieee80211_regdomain *regd)
++{
++	struct lx_radio *radio = (struct lx_radio *)wiphy->priv;
++	if (radio->registered) return;
++	wiphy->regulatory_flags |= REGULATORY_CUSTOM_REG;
++	for (unsigned band = 0; band < NUM_NL80211_BANDS; ++band) {
++		struct ieee80211_supported_band *s = wiphy->bands[band];
++		if (!s) continue;
++		int usable = 0, passive = 0;
++		for (int i = 0; i < s->n_channels; ++i) {
++			struct linuxkpi_ieee80211_channel *ch = &s->channels[i];
++			lx_ath_channel(ch, regd);
++			if (ch->flags & IEEE80211_CHAN_DISABLED) continue;
++			++usable;
++			if (ch->flags & IEEE80211_CHAN_NO_IR) ++passive;
++		}
++		if (radio->p1_trace)
++			lx_tell("P1reg: rules=%d band=%u usable=%d total=%d passive=%d\n",
++			    regd ? regd->n_reg_rules : 0, band, usable, s->n_channels, passive);
++	}
++	radio->kept = true;
++}
++#endif
++
+ /*
+  * What cfg80211 does with a domain (Linux: net/wireless/reg.c, handle_channel()): a channel
+  * may be used if a rule covers its 20 MHz, and takes the rule's limits; otherwise it is

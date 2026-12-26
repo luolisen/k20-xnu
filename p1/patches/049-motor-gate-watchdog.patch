@@ -1,0 +1,18 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4248,6 +4248,7 @@
+ #include "hakios.raphael-front-sensor.h"
+ #include "hakios.raphael-motor.h"
+ #include "p1-lift.inc"
++#include "p1-lift-gates.inc"
+ #include "hakios.raphael-front-capture-clocks.h"
+ #include "hakios.raphael-front-phy.h"
+ #include "hakios.raphael-front-frame.h"
+@@ -4268,6 +4269,7 @@
+ 			if (PE_parse_boot_argn("cam_hall", &hall, sizeof(hall)) && hall) {
+ 				if (hall == 1) p1_hall_inspect();
+ 				else if (hall == 4) { (void)p1_lift_observe(); return; }
++				else if (hall == 5) { (void)p1_guard_test(); return; }
+ 				else if (!p1_hall_probe(hall)) return;
+ 			}
+ 			uint32_t front_probe = 0;

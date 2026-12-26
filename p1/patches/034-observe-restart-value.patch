@@ -1,0 +1,18 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -3873,7 +3873,14 @@
+     uint32_t old=*at;
+     const char *state=old==0 ? "clear" : old==0x77665501U ? "normal" :
+         old==P1_BOOTLOADER_REASON ? "bootloader" : "occupied";
+-    if (query) { fb_reply("OKAY",state);return 1; }
++    if (query) {
++        char raw[]="occupied-00000000";
++        if (str_eq(state,"occupied")) {
++            for (unsigned i=0;i<8;i++) raw[9+i]="0123456789abcdef"[(old>>(28-4*i))&15];
++            state=raw;
++        }
++        fb_reply("OKAY",state);return 1;
++    }
+     if (str_eq(state,"occupied") || *at!=old) {
+         fb_reply("FAIL","restart word in use");return 1;
+     }

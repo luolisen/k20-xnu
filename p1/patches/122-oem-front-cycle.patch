@@ -1,0 +1,21 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4260,6 +4260,7 @@
+ #include "hakios.raphael-front-frame.h"
+ #include "hakios.raphael-front-shot.h"
+ #include "hakios.raphael-preview.h"
++#include "p1-travel.inc"
+ 
+ void
+ hakios_camera_init(void)
+@@ -4280,6 +4281,10 @@
+ 				else if (hall == 7) { (void)p1_wave_test(); return; }
+ 				else if (hall == 8) { (void)p1_field_track(); return; }
+ 				else if (hall == 9) { (void)p1_loopback(); return; }
++				else if (hall == 12) {
++					if (raphael_preview_init()) (void)p1_oem_roundtrip();
++					return;
++				}
+ 				else if (hall == 11) { p1_oem_bench(); return; }
+ 				else if (hall == 10) {
+ 					/* One explicitly selected, RAM-only commissioning attempt.

@@ -1,0 +1,17 @@
+diff --git a/xnu-deps/setup.sh b/xnu-deps/setup.sh
+index a56e7af..26562c7 100755
+--- a/xnu-deps/setup.sh
++++ b/xnu-deps/setup.sh
+@@ -133,7 +133,11 @@ stage1() {
+ 	if [ "$XNU_HOST_OS" = Darwin ]; then
+ 		# macOS has it all: mig (Xcode's; it takes $MIGCC and $MIGCOM from the kernel build), unifdef, csh
+ 		link "$(/usr/bin/xcrun -f mig)" host/bin/mig
+-		link "$(/usr/bin/xcrun -f migcom)" host/bin/migcom
++		local migcom
++		migcom=$(/usr/bin/xcrun -f migcom 2>/dev/null || true)
++		if [ ! -x "$migcom" ]; then migcom="$(xcode-select -p)/usr/libexec/migcom"; fi
++		[ -x "$migcom" ] || die "no migcom in Xcode or CLT"
++		link "$migcom" host/bin/migcom
+ 		link /usr/bin/unifdef host/bin/unifdef
+ 		link /bin/tcsh host/bin/tcsh
+ 	fi

@@ -1,0 +1,90 @@
+--- a/kernel/bsd/dev/hakios.sta.c
++++ b/kernel/bsd/dev/hakios.sta.c
+@@ -50,6 +50,7 @@
+ static struct hakios_sta_join fallback;        /* ... as it was before a join that has not come through yet */
+ 
+ static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
++extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+ static unsigned heard_count;
+ static struct hakios_sta_channel channels[CHANNELS_MOST];
+ static unsigned channel_count;
+@@ -169,6 +170,11 @@
+ 			heard_count = 0;
+ 			lck_mtx_unlock(&sta_lock);
+ 			ops->heard(heard_one, NULL);
++			/* Only publish counts. No SSIDs, peer addresses or packet contents. */
++			lck_mtx_lock(&sta_lock);
++			unsigned count = heard_count;
++			lck_mtx_unlock(&sta_lock);
++			hakios_tl("K20/P1 WLAN scan status=%d passive=%u bss=%u\n", error, scan.passive, count);
+ 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
+ 		}
+ 
+@@ -214,6 +220,7 @@
+ 		sta_thread_made = true;
+ 	}
+ 	channel_count = ops->channels(channels, CHANNELS_MOST);
++	hakios_tl("K20/P1 WLAN station channels=%u\n", channel_count);
+ 	lck_mtx_lock(&sta_lock);
+ 	sta_ops = ops;
+ 	sta_on = true;
+--- a/kernel/bsd/dev/hakios.apple80211.c
++++ b/kernel/bsd/dev/hakios.apple80211.c
+@@ -678,6 +678,7 @@
+ 	unsigned times, answered;
+ 	int last_error;
+ } kinds[96];
++extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+ static unsigned kind_count;
+ 
+ static void
+@@ -733,6 +734,12 @@
+ 	proc_selfname(who, sizeof(who));
+ 	error = is_set ? set(request, what, sizeof(what)) : get(request);
+ 	note(request, is_set, error);
++	if (said < 800 && (request->req_type == 10 || request->req_type == 86 ||
++	    request->req_type == 19 || request->req_type == 27 || request->req_type == 20 ||
++	    (request->req_type == 11 && error != 0))) {
++		hakios_tl("K20/P1 WLAN ioctl wifid=%u set=%u type=%d error=%d\n",
++		    !strcmp(who,"wifid"), is_set, request->req_type, error);
++	}
+ 	/* (a request that is repeated for ever is said a few hundred times) */
+ 	if (said < 800) {
+ 		said++;
+--- a/kernel/iokit/Kernel/hakios.wlan.cpp
++++ b/kernel/iokit/Kernel/hakios.wlan.cpp
+@@ -30,6 +30,7 @@
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ 
++extern "C" void hakios_tl(const char *, ...);
+ extern "C" void HakiosWLANStart(const char * interface, const uint8_t * address);
+ 
+ class IO80211Controller : public IOService
+@@ -100,6 +101,7 @@
+ 	if (platform == NULL || controller == NULL || wlan == NULL || !controller->init() || !wlan->init()) {
+ 		OSSafeReleaseNULL(controller);
+ 		OSSafeReleaseNULL(wlan);
++		hakios_tl("K20/P1 WLAN registry stage=0\n");
+ 		IOLog("HakiosWLAN: cannot create the services\n");
+ 		return;
+ 	}
+@@ -110,6 +112,7 @@
+ 	controller->setProperty("IOBuiltin", true);
+ 	if ((controller = (IO80211Controller *) publish(controller, platform, "HakiosWLANController")) == NULL) {
+ 		wlan->release();
++		hakios_tl("K20/P1 WLAN registry stage=1\n");
+ 		IOLog("HakiosWLAN: the controller did not start\n");
+ 		return;
+ 	}
+@@ -129,8 +132,10 @@
+ 	wlan->setProperty("IOPrimaryInterface", true);
+ 	wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
+ 	if (publish(wlan, controller, "HakiosWLAN") == NULL) {
++		hakios_tl("K20/P1 WLAN registry stage=2\n");
+ 		IOLog("HakiosWLAN: the service did not start\n");
+ 	} else {
++		hakios_tl("K20/P1 WLAN registry stage=3\n");
+ 		wlan->release();
+ 	}
+ 	controller->release();

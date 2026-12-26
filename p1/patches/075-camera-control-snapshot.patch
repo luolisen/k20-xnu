@@ -1,0 +1,365 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -418,7 +418,8 @@
+ 	bool            enabled;
+ 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
+ 	bool            said_shape;
+-	uint64_t        delivered, refused;
++	_Atomic uint64_t delivered;
++	uint64_t        refused;
+ 	uint64_t        rate_frames, rate_first, rate_last; /* actual successful output callbacks */
+     unsigned        gap_100, gap_250;
+     double          gap_max;
+@@ -453,6 +454,120 @@
+ 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
+ };
+ 
++/* A property call can re-enter while a buffer handler owns the output
++ * lock. This separate lock protects only plain control values. Keep CF
++ * conversions, driver I/O and every callback outside the critical section. */
++struct camera_settings {
++	float zoom;
++	float af_window[4];
++	bool af_now, af_locked;
++};
++
++struct camera_controls {
++	pthread_mutex_t lock;
++	struct camera_settings pending;
++};
++
++static void
++controls_init(struct camera_controls *c)
++{
++	pthread_mutex_init(&c->lock, NULL);
++	c->pending = (struct camera_settings){ .zoom = 1, .af_window = { .3f, .3f, .7f, .7f } };
++}
++
++static struct camera_settings
++controls_get(struct camera_controls *c, bool consume)
++{
++	pthread_mutex_lock(&c->lock);
++	struct camera_settings v = c->pending;
++	if (consume) c->pending.af_now = false;
++	pthread_mutex_unlock(&c->lock);
++	return v;
++}
++
++static bool
++controls_zoom(struct camera_controls *c, double zoom, float *previous)
++{
++	if (!isfinite(zoom)) return false;
++	pthread_mutex_lock(&c->lock);
++	*previous = c->pending.zoom;
++	c->pending.zoom = (float)(zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom);
++	pthread_mutex_unlock(&c->lock);
++	return true;
++}
++
++static void
++controls_focus(struct camera_controls *c, bool lock)
++{
++	pthread_mutex_lock(&c->lock);
++	c->pending.af_locked = lock;
++	c->pending.af_now = !lock;
++	pthread_mutex_unlock(&c->lock);
++}
++
++static double
++dict_number(CFDictionaryRef d, const char *name, double otherwise)
++{
++	CFStringRef k = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
++	CFTypeRef v = CFDictionaryGetValue(d, k);
++	double n = otherwise;
++
++	CFRelease(k);
++	if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
++		CFNumberGetValue(v, kCFNumberDoubleType, &n);
++	}
++	return n;
++}
++
++/* AFWindowParams: the first window, as fractions of the frame; none (or not one) is the middle */
++static void
++decode_window(float out[4], CFTypeRef value)
++{
++	CFDictionaryRef w = NULL;
++	double x0, y0, width, height;
++
++	if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0) {
++		w = CFArrayGetValueAtIndex(value, 0);
++	}
++	if (w == NULL || CFGetTypeID(w) != CFDictionaryGetTypeID() || (width = dict_number(w, "width", 0)) <= 0 ||
++	    (height = dict_number(w, "height", 0)) <= 0 ||
++	    !isfinite(width) || !isfinite(height) || width > 1000 || height > 1000 ||
++	    !isfinite(x0 = dict_number(w, "hStart", 0)) || !isfinite(y0 = dict_number(w, "vStart", 0))) {
++		out[0] = out[1] = 0.3f;
++		out[2] = out[3] = 0.7f;
++		return;
++	}
++	x0 /= 1000;
++	y0 /= 1000;
++	width /= 1000;
++	height /= 1000;
++	/* (at least a tenth of the frame each way, about the middle of what was asked) */
++	if (width < 0.1) {
++		x0 -= (0.1 - width) / 2;
++		width = 0.1;
++	}
++	if (height < 0.1) {
++		y0 -= (0.1 - height) / 2;
++		height = 0.1;
++	}
++	x0 = x0 < 0 ? 0 : x0 + width > 1 ? 1 - width : x0;
++	y0 = y0 < 0 ? 0 : y0 + height > 1 ? 1 - height : y0;
++	out[0] = (float)x0;
++	out[1] = (float)y0;
++	out[2] = (float)(x0 + width);
++	out[3] = (float)(y0 + height);
++}
++
++static void
++controls_window(struct camera_controls *c, CFTypeRef value)
++{
++	float window[4];
++	decode_window(window, value);
++	pthread_mutex_lock(&c->lock);
++	memcpy(c->pending.af_window, window, sizeof(window));
++	pthread_mutex_unlock(&c->lock);
++}
++
+ struct stream {
+ 	CFArrayRef      formats;
+ 	CFDictionaryRef supported;
+@@ -462,20 +577,18 @@
+ 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+ 	int             format_index;
+ 	double          min_fps, max_fps;
+-	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
++	struct camera_controls controls;
+ 	const struct camera *camera;
+ 	CFStringRef     port;
+-	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
+-	bool            af_locked;      /* LockAFNow: no search but one asked for */
+-	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
+ 	struct output   out[OUTPUTS];
+ 	pthread_mutex_t lock;
+ 	pthread_t       worker;
+-	volatile bool   running;
+-	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
++	_Atomic bool    running;
++	_Atomic bool    graph_running;  /* the capture graph has started this stream: frames may be given out */
+ 	bool            worker_started;
+ 	int             torch;
+-	uint64_t        frames, stills_given;
++	_Atomic uint64_t frames;
++	uint64_t        stills_given;
+ };
+ 
+ static struct stream *
+@@ -611,7 +724,7 @@
+ 	} else if (key_is(key, "MaxZoomFactor")) {
+ 		value = number_f(MAX_ZOOM);
+ 	} else if (key_is(key, "ZoomFactor")) {
+-		value = number_f(s->zoom);
++		value = number_f(controls_get(&s->controls, false).zoom);
+ 	} else if (key_is(key, "SupportedColorSpaces")) {
+ 		CFNumberRef srgb = number_i(0);
+ 
+@@ -632,62 +745,23 @@
+ 
+ static void torch_set(struct stream *s, CFTypeRef value);
+ 
+-static double
+-dict_number(CFDictionaryRef d, const char *name, double otherwise)
+-{
+-	CFStringRef k = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+-	CFTypeRef v = CFDictionaryGetValue(d, k);
+-	double n = otherwise;
+-
+-	CFRelease(k);
+-	if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+-		CFNumberGetValue(v, kCFNumberDoubleType, &n);
+-	}
+-	return n;
+-}
+-
+-/* AFWindowParams: the first window, as fractions of the frame; none (or not one) is the middle */
+-static void
+-af_window(struct stream *s, CFTypeRef value)
+-{
+-	CFDictionaryRef w = NULL;
+-	double x0, y0, width, height;
+-
+-	if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0) {
+-		w = CFArrayGetValueAtIndex(value, 0);
+-	}
+-	if (w == NULL || CFGetTypeID(w) != CFDictionaryGetTypeID() || (width = dict_number(w, "width", 0)) <= 0 ||
+-	    (height = dict_number(w, "height", 0)) <= 0) {
+-		s->af_window[0] = s->af_window[1] = 0.3f;
+-		s->af_window[2] = s->af_window[3] = 0.7f;
+-		return;
+-	}
+-	x0 = dict_number(w, "hStart", 0) / 1000;
+-	y0 = dict_number(w, "vStart", 0) / 1000;
+-	width /= 1000;
+-	height /= 1000;
+-	/* (at least a tenth of the frame each way, about the middle of what was asked) */
+-	if (width < 0.1) {
+-		x0 -= (0.1 - width) / 2;
+-		width = 0.1;
+-	}
+-	if (height < 0.1) {
+-		y0 -= (0.1 - height) / 2;
+-		height = 0.1;
+-	}
+-	x0 = x0 < 0 ? 0 : x0 + width > 1 ? 1 - width : x0;
+-	y0 = y0 < 0 ? 0 : y0 + height > 1 ? 1 - height : y0;
+-	s->af_window[0] = (float)x0;
+-	s->af_window[1] = (float)y0;
+-	s->af_window[2] = (float)(x0 + width);
+-	s->af_window[3] = (float)(y0 + height);
+-}
+-
+ static OSStatus
+ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ {
+ 	struct stream *s = stream_of(o);
+ 
++#ifdef P1_CAMERA_GESTURES
++	/* The clock domain is the same as the kernel's tl: p event. Only
++	 * property names and times, never the scene or client identity. */
++	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow") || key_is(key, "AEMeteringMode") ||
++	    key_is(key, "LockAFNow") || key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") ||
++	    key_is(key, "FocusNow") || key_is(key, "PeakTrackingFocusNow") || key_is(key, "AutoFocusMode") ||
++	    key_is(key, "RegionOfInterestForCameraControls") || key_is(key, "ExposureBias")) {
++		char name[80];
++		if (CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8))
++			say("P1 control event: key=%s us=%.0f", name, camera_interval_ms(0, mach_absolute_time()) * 1000);
++	}
++#endif
+ 	if (key_is(key, "FormatIndex")) {
+ 		int64_t i = 0;
+ 
+@@ -712,11 +786,12 @@
+ 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+ 			CFNumberGetValue(value, kCFNumberDoubleType, &zoom);
+ 		}
++		float previous;
++		if (!controls_zoom(&s->controls, zoom, &previous)) return ERR_PARAM;
+ 		zoom = zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
+-		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
++		if (fabs(zoom - previous) >= 0.25 || (zoom == 1) != (previous == 1)) {
+ 			say("stream: zoom %.2fx", zoom);
+ 		}
+-		s->zoom = (float)zoom;
+ 		return 0;
+ 	}
+ 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
+@@ -825,13 +900,12 @@
+ 			say_value("stream: focus:", key, value);        /* (an empty window, the middle: often, unsaid) */
+ 		}
+ 		if (key_is(key, "AFWindowParams")) {
+-			af_window(s, value);
++			controls_window(&s->controls, value);
+ 		} else if (key_is(key, "LockAFNow")) {
+-			s->af_locked = true;
++			controls_focus(&s->controls, true);
+ 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
+ 		    key_is(key, "PeakTrackingFocusNow")) {
+-			s->af_locked = false;
+-			s->af_now = true;
++			controls_focus(&s->controls, false);
+ 		}
+ 		return 0;
+ 	}
+@@ -1556,6 +1630,9 @@
+ 	uint32_t raw_stride = front ? 3248 : 5008;
+ 	float lux = -1, cct = -1;
+ 	struct af af = { 0 };
++#ifdef P1_CAMERA_GESTURES
++	int last_focus_flags = -1;
++#endif
+ 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+ 
+ 	pthread_setname_np("hakios-camera");
+@@ -1704,7 +1781,8 @@
+ 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
+ 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+ 		isp_tune(&isp, lux, cct);
+-		isp.zoom = s->zoom;
++		struct camera_settings control = controls_get(&s->controls, true);
++		isp.zoom = control.zoom;
+ 		isp.turned = s->camera->turned;
+ 		if (isp_ae(&isp, f, &st, &c)) {
+ 			ssize_t accepted = write(device, &c, sizeof(c));
+@@ -1729,14 +1807,16 @@
+ 			say("Raphael focus warm start: parked=%u last-focused=%u; bounded steps then fresh local search",
+ 			    f->focus, raphael_saved_focus);
+ 		}
+-		if (s->af_now) {
+-			s->af_now = false;
++		if (control.af_now) {
++			/* A dark exposure may have one pending sample from the previous window. */
++			af.measured = 0;
++			af.sum_sharpness = af.sum_level = 0;
+ 			/* (whatever it was doing: at once, from the next frame) */
+ 			af.state = AF_STEADY;
+ 			af.now = true;
+ 			af.sweep = !rear_warm_starting;
+ 		}
+-		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
++		af_frame(device, &af, f, raw, control.af_window, control.af_locked);
+ 		if (rear_warm_starting && af.state == AF_WATCH && af.sharpness > 0)
+ 			rear_warm_starting = false;
+ 		uint64_t controlled = mach_absolute_time();
+@@ -1754,15 +1834,18 @@
+ 			.valid = !front && af.bounded_driver_ramp && f->focus >= af.minimum && f->focus <= af.maximum,
+ 			.scanning = af.now || af.state == AF_CLIMB || af.state == AF_SWEEP || af.state == AF_FINE_SEARCH || af.state == AF_SETTLE,
+ 			.stable = af.state == AF_WATCH && !af.now && af.at == f->focus && af.target == af.at && af.sharpness > 0,
+-			.locked = s->af_locked, .peak = af.frame_peak
++			.locked = control.af_locked, .peak = af.frame_peak
+ 		};
+ 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, &feedback);
+ #ifdef P1_CAMERA_GESTURES
+-		if (feedback.valid && (trace || (s->frames % 15) == 0)) {
+-			say("P1 focus feedback: seq=%llu scan=%d stable=%d locked=%d score=%d attached=%d",
++		int flags = feedback.scanning | (feedback.stable << 1) | (feedback.locked << 2);
++		if (feedback.valid && (trace || (s->frames % 15) == 0 || flags != last_focus_flags)) {
++			last_focus_flags = flags;
++			say("P1 focus feedback: seq=%llu scan=%d stable=%d locked=%d score=%d attached=%d us=%.0f",
+ 			    (unsigned long long)f->sequence, feedback.scanning, feedback.stable, feedback.locked,
+ 			    feedback.peak > 0, metadata && md_key[MD_AF_STABLE] && md_key[MD_PEAK_SUM] &&
+-			    CFDictionaryContainsKey(metadata, md_key[MD_AF_STABLE]) && CFDictionaryContainsKey(metadata, md_key[MD_PEAK_SUM]));
++			    CFDictionaryContainsKey(metadata, md_key[MD_AF_STABLE]) && CFDictionaryContainsKey(metadata, md_key[MD_PEAK_SUM]),
++			    camera_interval_ms(0, controlled) * 1000);
+ 		}
+ #endif
+ 		uint64_t metadata_done = mach_absolute_time();
+@@ -1872,6 +1955,7 @@
+ 	}
+ 	s->running = true;
+ 	s->frames = 0;
++	for (int i = 0; i < OUTPUTS; i++) s->out[i].delivered = 0;
+ 	say("stream: frames begin (format %d)", s->format_index);
+ 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
+ 		s->running = false;
+@@ -2006,6 +2090,7 @@
+ 	if (s->torch >= 0) {
+ 		close(s->torch);
+ 	}
++	pthread_mutex_destroy(&s->controls.lock);
+ }
+ 
+ static CFStringRef
+@@ -2038,9 +2123,7 @@
+ 	pthread_mutex_init(&s->metadata_lock, NULL);
+ 	s->torch = -1;
+ 	s->min_fps = 2;
+-	s->zoom = 1;
+-	s->af_window[0] = s->af_window[1] = 0.3f;
+-	s->af_window[2] = s->af_window[3] = 0.7f;
++	controls_init(&s->controls);
+ 	s->max_fps = 30;
+ 	s->camera = camera;
+ 	s->port = port;

@@ -1,0 +1,53 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2361,7 +2361,7 @@
+ 			glink_say(GLINK_INTENT_REQUEST, channel->ours, length, NULL, 0);
+ 			asked = true;
+ 		}
+-		if (waited >= 5000 || (!fits && asked && channel->request_answered && !channel->request_granted)) {
++		if ((p1_sensor_edge && p1_slpi_cancel) || waited >= 5000 || (!fits && asked && channel->request_answered && !channel->request_granted)) {
+ 			lck_mtx_unlock(&glink_lock);
+ 			return found < 0 ? ENOBUFS : EAGAIN;
+ 		}
+@@ -2418,7 +2418,7 @@
+ 	memcpy(packet + 1, data, length);
+ 	error = glink_send(&glink.channel[CHANNEL_QRTR], packet, (uint32_t)sizeof(*packet) + padded);
+ 	kfree_data(packet, sizeof(*packet) + padded);
+-	qrtr_out += error == 0;
++	if (!error) os_atomic_inc(&qrtr_out, relaxed);
+ 	return error;
+ }
+ 
+@@ -2438,6 +2438,7 @@
+ extern void hakios_raphael_input_feed(uint32_t,const int16_t *,unsigned);
+ #include "p1-pcm.inc"
+ #include "p1-slim.inc"
++#include "p1-ssc-client.inc"
+ 
+ extern bool hakios_raphael_codec_supply(unsigned, uint32_t [6]);
+ extern bool hakios_raphael_tavil_window(unsigned *);
+@@ -2595,11 +2596,12 @@
+ 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
+ 		if (header.size < 4 || ((control.command == QRTR_NEW_SERVER || control.command == QRTR_DEL_SERVER) &&
+ 		    header.size < sizeof(control))) return;
+-		if (!p1_sensor_edge) p1_slim_event(&header, &control);
++		if (p1_sensor_edge) p1_ssc_event(&header,&control);
++		else p1_slim_event(&header, &control);
+ 		qrtr_control(&header, &control);
+ 		return;
+ 	}
+-	if (!p1_sensor_edge && p1_slim_receive(&header, data + at)) return;
++	if (p1_sensor_edge ? p1_ssc_receive(&header,data+at) : p1_slim_receive(&header,data+at)) return;
+ 	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
+ 	    header.from_node, header.from_port, header.to_port);
+ }
+@@ -3422,7 +3424,8 @@
+ 
+ 	uint32_t survey = 0;
+ 	if (PE_parse_boot_argn("p1_slpi", &survey, sizeof(survey))) {
+-		p1_sensor_edge = survey==2 && p1_slpi_allowed();
++		p1_sensor_edge = (survey==2 || survey==3) && p1_slpi_allowed();
++		p1_ssc.enabled = survey==3 && p1_sensor_edge;
+ 		p1_slpi_survey_start();
+ 		return;
+ 	}

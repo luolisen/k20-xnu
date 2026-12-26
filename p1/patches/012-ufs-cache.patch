@@ -1,0 +1,48 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -2537,6 +2537,8 @@
+ 	uint64_t checkpoint;
+ 	uint64_t forced_base;
+ 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
++	const void *local_map;
++	uint32_t local_map_size;
+ 	int usb_mode;
+ };
+ 
+@@ -2574,7 +2576,7 @@
+ 		if (e->reserved || e->name[15] || !e->size ||
+ 		    e->size > (uint64_t)(pend - p) - sizeof(*e) ||
+ 		    ((e->size + 15ULL) & ~15ULL) > (uint64_t)(pend - p) - sizeof(*e)) return 0;
+-		if (!str_eq(e->name, "kernel") && !str_eq(e->name, "ramdisk") && !str_eq(e->name, "loader.efi") &&
++		if (!str_eq(e->name, "kernel") && !str_eq(e->name, "ramdisk") && !str_eq(e->name, "loader.efi") && !str_eq(e->name, "p1map") &&
+ 		    text[e->size - 1] != 0) return 0;
+ 		if (verbose) {
+ 			print("payload entry '%s' size %x\n", e->name, (uint64_t)e->size);
+@@ -2582,6 +2584,9 @@
+ 		if (str_eq(e->name, "ramdisk")) {
+ 			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
+ 			pi->ramdisk_size = e->size;
++		} else if (str_eq(e->name, "p1map")) {
++			if (pi->local_map) return 0;
++			pi->local_map = text; pi->local_map_size = e->size;
+ 		} else if (str_eq(e->name, "kernel")) {
+ 			pi->kernel = p + sizeof(*e);
+ 		} else if (str_eq(e->name, "cmdline")) {
+@@ -2774,6 +2779,8 @@
+ #error "P1 RAM loader requires a read-only kernel and loader configuration"
+ #endif
+ 
++#include "p1-ufs-cache.inc"
++
+ static int
+ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ {
+@@ -2835,6 +2842,8 @@
+ 	/* A resident image next to a payload ramdisk: two disks (which is which is decided where the device tree is written). */
+ 	uint64_t rd1_pa = 0, rd1_size = 0;
+ 
++	if (pi.local_map && (pi.resident_rd || pi.forced_base || !pi.ramdisk ||
++	    !p1_load_cache(pi.local_map, pi.local_map_size))) return 0;
+ 	if (pi.resident_rd != 0) {
+ 		resident_rd_size = pi.resident_rd;
+ 	}

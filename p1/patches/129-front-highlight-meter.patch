@@ -1,0 +1,117 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -2149,6 +2149,12 @@
+ 		struct camera_settings control = controls_get(&s->controls, true);
+ 		isp.zoom = control.zoom;
+ 		isp.turned = s->camera->turned;
++#ifdef P1_FRONT_PREVIEW
++		if (front && s->frames % 30 == 0)
++			say("P1meter: seq=%llu mean=%.2f green=%.2f peak=%.2f clip=%u/%u neutral=%u wb=%.3f/%.3f digital=%.3f lines=%u gain=%u",
++			    f->sequence, st.mean[1], st.bright, st.front_peak, st.front_clipped, st.cells, st.neutral_cells,
++			    isp.wb[0], isp.wb[2], isp.digital, f->exposure_lines, f->gain);
++#endif
+ 		if (isp_ae(&isp, f, &st, &c)) {
+ 			ssize_t accepted = write(device, &c, sizeof(c));
+ 			if (complete_frame && !front && trace)
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -156,6 +156,7 @@
+ }
+ 
+ static inline void lsc_at(const struct isp *isp, float u, float v, float g[3]);
++static inline bool p1_front_raw(const struct hakios_camera_frame *f);
+ 
+ void
+ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
+@@ -165,6 +166,8 @@
+ 	float gains[3] = { 1, 1, 1 };
+ 	int r, b;
+     bool noise = f->sensor == 1 && f->black == 64 && f->gain_max && f->gain == f->gain_max;
++    const bool meter = isp && p1_front_raw(f) && f->bayer == 1 && isp->lsc.on;
++    unsigned peak_bins[128] = {0};
+ 
+ 	memset(s, 0, sizeof(*s));
+ 	cell_places(f->bayer, &r, &b);
+@@ -189,6 +192,21 @@
+ 			sum[0] += v[r];
+ 			sum[1] += g;
+ 			sum[2] += v[b];
++			/* Use the preceding frame's transform, before AWB drops highlights.
++			 * A green-only meter misses clipping after the front lens grid,
++			 * colour gains and matrix. Reuse this interpolation for AWB. */
++			if (meter) {
++				lsc_at(isp, (float)cx / (cells_w - 1), v_pos, gains);
++				float cr = v[r] * gains[0] * isp->wb[0], cg = g * gains[1] * isp->wb[1];
++				float cb = v[b] * gains[2] * isp->wb[2], peak = 0;
++				for (int k = 0; k < 3; ++k) {
++					const float *row = isp->ccm[k];
++					float level = row[0] * cr + row[1] * cg + row[2] * cb;
++					if (level > peak) peak = level;
++				}
++				++peak_bins[peak >= 2032 ? 127 : ((unsigned)peak >> 4)];
++				s->front_clipped += peak * isp->digital >= WHITE;
++			}
+ 			/*
+ 			 * The white balance leaves out a cell with a colour near white -- a lamp, a screen:
+ 			 * green, the most sensitive, stops there first and the cell would count as magenta --
+@@ -202,7 +220,7 @@
+ 				 * the light there counts for that much more than in the frame as it comes.
+ 				 */
+ 				if (isp != NULL && isp->lsc.on) {
+-					lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
++					if (!meter) lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
+ 					cr *= gains[0];
+ 					cg *= gains[1];
+ 					cb *= gains[2];
+@@ -241,6 +259,15 @@
+ 		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
+ 		s->neutral[c] = s->neutral_cells ? neutral[c] / s->neutral_cells : 0;
+ 	}
++	if (meter && s->cells) {
++		for (int i = 127, above = 0; i >= 0; --i) {
++			above += peak_bins[i];
++			if (above * 100 >= (int)s->cells) {
++				s->front_peak = i * 16 + 8;
++				break;
++			}
++		}
++	}
+ 	for (int i = 63, above = 0; i >= 0; i--) {
+ 		above += s->hist[i];
+ 		if (above * 100 >= (int)s->cells) {
+@@ -273,6 +300,12 @@
+ 	ratio = target / mean;
+ 	if (bright * ratio > 0.9 * WHITE && bright > 0) {
+ 		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
++	}
++	if (p1_front_raw(f) && s->front_peak > 0 && isp->digital > 0) {
++		/* Keep headroom in every channel. A bright window must not drive
++		 * the mean below one quarter of the ordinary grey target. */
++		double limit = 0.90 * WHITE / (s->front_peak * isp->digital);
++		ratio = fmin(ratio, fmax(limit, 0.25 * target / mean));
+ 	}
+ 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
+ 	if (ratio > 0.94 && ratio < 1.06) {
+@@ -300,9 +333,9 @@
+ 		gain = (uint32_t)(g * f->gain_unity);
+ 	}
+ 	isp->digital = (float)digital;
+-    /* At the rear sensor ceiling, the requested digital gain may still
++    /* At the sensor ceiling, the requested digital gain may still
+      * change. Do not write the same exposure triplet every single frame. */
+-    if (f->sensor == 1 && isp->asked && frame_lines && frame_lines == f->frame_lines &&
++    if ((f->sensor == 1 || p1_front_raw(f)) && isp->asked && frame_lines && frame_lines == f->frame_lines &&
+         lines == f->exposure_lines && gain == f->gain && frame_lines == isp->asked_frame_lines) {
+         return false;
+     }
+--- a/userland/src/camera_isp.h
++++ b/userland/src/camera_isp.h
+@@ -17,6 +17,8 @@
+ struct isp_stats {
+ 	double          mean[3];        /* R, G, B above black, in 10-bit steps */
+ 	double          bright;         /* the level of green that 1 % of the cells are above */
++	double          front_peak;     /* 99th percentile after shading, WB and CCM, before digital gain */
++	uint32_t        front_clipped;  /* estimated cells with any output channel at white */
+ 	uint32_t        green_delta[16]; /* near-black noise estimate from the two green sites */
+ 	uint32_t        hist[64];       /* green above black, 16 steps a bin */
+ 	uint32_t        cells;

@@ -1,0 +1,21 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -1122,7 +1122,8 @@
+ {
+ 	if (!hakios_is_raphael() || rail >= 4) return false;
+ 	lck_mtx_lock(&rpmh_lock);
+-	bool ok = restore ? raphael_power_restore(&raphael_camera_power, &raphael_camera_power_ops, NULL, rail) :
++	bool ok = rail == 1 && p1_av_profile() ? p1_bob_camera_step(restore) :
++	    restore ? raphael_power_restore(&raphael_camera_power, &raphael_camera_power_ops, NULL, rail) :
+ 	    raphael_power_enable(&raphael_camera_power, &raphael_camera_power_ops, NULL, rail);
+ 	tell("raphael-camera: %s %s request: %s (dirty=%#x)\n", raphael_power_rails[rail].name,
+ 	    restore ? "restore" : "enable", ok ? "verified" : "FAILED", raphael_camera_power.dirty[rail]);
+@@ -1134,7 +1135,7 @@
+ hakios_raphael_camera_power_end(void)
+ {
+ 	lck_mtx_lock(&rpmh_lock);
+-	bool ok = raphael_power_end(&raphael_camera_power);
++	bool ok = !(p1_codec_rail.owners & P1_BOB_CAM) && raphael_power_end(&raphael_camera_power);
+ 	lck_mtx_unlock(&rpmh_lock);
+ 	return ok;
+ }

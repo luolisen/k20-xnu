@@ -1,0 +1,5 @@
+/redwood/bin/hello_dyn K20-P1-GLES
+/redwood/bin/cpu_test
+/redwood/bin/cpu_test 45 &
+/redwood/bin/rwtouch wait 16
+/redwood/bin/gl_test 5 1080 2340

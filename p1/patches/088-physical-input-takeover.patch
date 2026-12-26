@@ -1,0 +1,99 @@
+--- a/kernel/bsd/dev/hakios.input.c
++++ b/kernel/bsd/dev/hakios.input.c
+@@ -12,6 +12,8 @@
+ #include <sys/hakios.input.h>
+ #include <sys/hakios.raphael-bt.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
++#include "p1-input-owner.h"
+ #include <sys/uio.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -120,13 +122,26 @@
+ 	}
+ }
+ 
++static struct p1_input_owner p1_owner = { .state = -1 };
++
++SYSCTL_DECL(_kern_hakios);
++static int
++p1_input_taken SYSCTL_HANDLER_ARGS
++{
++	if (req->newptr) return EPERM;
++	lck_mtx_lock(&touch_lock);
++	int value = p1_owner.state;
++	lck_mtx_unlock(&touch_lock);
++	return sysctl_handle_int(oidp, &value, 0, req);
++}
++SYSCTL_PROC(_kern_hakios, OID_AUTO, p1_ui_taken, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, p1_input_taken, "I", "RAM UI diagnostic: -1 off, 0 unattended, 1 user control");
++
++/* Caller holds touch_lock. */
+ static void
+-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
++touch_enqueue(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+ {
+ 	struct hakios_touch *t;
+-
+-	hakios_cpufreq_boost();
+-	lck_mtx_lock(&touch_lock);
+ 	if (touch_tail - touch_head == TOUCH_QUEUE) {
+ 		touch_head++;                   /* nobody reads: drop the oldest */
+ 	}
+@@ -142,11 +157,21 @@
+ 	t->finger = finger;
+ 	t->x = x > 65535 ? 65535 : x;
+ 	t->y = y > 65535 ? 65535 : y;
+-	if (from_driver) {
+-		count_fingers(type, finger);
+-	}
++}
++
++static int
++touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
++{
++	hakios_cpufreq_boost();
++	lck_mtx_lock(&touch_lock);
++	int prior = p1_owner.state;
++	int error = p1_input_route(&p1_owner, from_driver, type, finger, x, y, touch_enqueue);
++	if (from_driver) count_fingers(type, finger);
++	bool taken = prior == 0 && p1_owner.state == 1;
+ 	lck_mtx_unlock(&touch_lock);
+-	wakeup(&touch_queue);
++	if (taken) hakios_tl("p1ui-owner: physical input, script disabled\n");
++	if (!error) wakeup(&touch_queue);
++	return error;
+ }
+ 
+ void
+@@ -209,7 +234,8 @@
+ 		if (t.type < HAKIOS_TOUCH_DOWN || t.type > HAKIOS_BUTTON_UP) {
+ 			return EINVAL;
+ 		}
+-		touch_post(t.type, t.finger, t.x, t.y, false);
++		error = touch_post(t.type, t.finger, t.x, t.y, false);
++		if (error) break;
+ 	}
+ 	return error;
+ }
+@@ -223,6 +249,20 @@
+ void
+ hakios_input_init(void)
+ {
++	uint32_t guarded = 0, write = 1, camera = 0, trace = 0;
++	char mounted[64] = {0};
++	if (hakios_is_raphael() &&
++	    PE_parse_boot_argn("p1_ui_guard", &guarded, sizeof(guarded)) && guarded == 1 &&
++	    PE_parse_boot_argn("cam", &camera, sizeof(camera)) && camera == 5 &&
++	    PE_parse_boot_argn("touch_lat", &trace, sizeof(trace)) && trace == 1 &&
++	    PE_parse_boot_argn("ufs_write", &write, sizeof(write)) && write == 0 &&
++	    !PE_parse_boot_argn("var_hfs", mounted, sizeof(mounted)-1) &&
++	    !PE_parse_boot_argn("p1_bus", mounted, sizeof(mounted)-1)) {
++		lck_mtx_lock(&touch_lock);
++		p1_owner.state = 0;
++		lck_mtx_unlock(&touch_lock);
++		hakios_tl("p1ui-owner: guarded RAM input ready\n");
++	}
+ 	int major = cdevsw_add(-1, &touch_cdevsw);
+ 
+ 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {

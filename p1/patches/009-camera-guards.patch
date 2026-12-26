@@ -1,0 +1,142 @@
+diff --git a/kernel/bsd/dev/hakios.raphael-front-preview.h b/kernel/bsd/dev/hakios.raphael-front-preview.h
+index cb8cdad..746f697 100644
+--- a/kernel/bsd/dev/hakios.raphael-front-preview.h
++++ b/kernel/bsd/dev/hakios.raphael-front-preview.h
+@@ -18,6 +18,11 @@ raphael_front_select(uint32_t sensor)
+     }
+     bool ok;
+     if (sensor == 2) {
++        /* Rear-only builds must never raise the pop-up camera, even for a
++         * direct cdev command. front_session_init also supports a cold path. */
++        uint32_t enabled = 0;
++        if (!PE_parse_boot_argn("cam_front_session", &enabled, sizeof(enabled)) || enabled != 1)
++            return ENODEV;
+         if (!rear_session_drain_locked()) return EIO;
+         ok = front_session_init() && raphael_motor_init() && raphael_motor_move(true);
+         if (ok) front_stop_requested=false;
+diff --git a/tools/check-raphael-clock-votes.py b/tools/check-raphael-clock-votes.py
+index df4bb04..3c61c75 100644
+--- a/tools/check-raphael-clock-votes.py
++++ b/tools/check-raphael-clock-votes.py
+@@ -17,7 +17,9 @@ code = r'''
+ #include <string.h>
+ #include <assert.h>
+ #define CMD_DB_SIZE 0x20000
++#ifndef __offsetof
+ #define __offsetof offsetof
++#endif
+ #define tell printf
+ ''' + types + r'''
+ static union { uint64_t align; uint8_t bytes[CMD_DB_SIZE]; } storage;
+diff --git a/tools/check-raphael-preview.py b/tools/check-raphael-preview.py
+index f244356..b7ea3d0 100644
+--- a/tools/check-raphael-preview.py
++++ b/tools/check-raphael-preview.py
+@@ -6,6 +6,23 @@ import tempfile
+ root=Path(__file__).resolve().parents[1]
+ source=(root/'xnu/files/bsd/dev/hakios.raphael-preview.h').read_text()
+ abi=(root/'userland/src/hakios.camera.h').read_text()
++# Compile the real selection policy. Hardware and worker threads do not run in this fixture.
++front=(root/'xnu/files/bsd/dev/hakios.raphael-front-preview.h').read_text()
++selector=front[:front.index('#include')]+front[front.index('static int\nraphael_front_select'):front.index('static int\nraphael_front_read_locked')]
++source=source.replace('#include "hakios.raphael-front-preview.h"',r"""
++static bool rear_stop_requested,front_stop_requested;
++static struct { bool dirty,up; } raphael_motor;
++static bool rear_session_drain_locked(void){assert(0);return false;}
++static bool front_session_init(void){assert(0);return false;}
++static bool front_session_drain_locked(void){assert(0);return false;}
++static bool raphael_motor_init(void){assert(0);return false;}
++static bool raphael_motor_move(bool up){(void)up;assert(0);return false;}
++static bool raphael_motor_restore(void){assert(0);return false;}
++static bool raphael_session_init(void);
++static int raphael_session_read(struct uio *);
++static int raphael_session_focus_command(uint32_t);
++static int raphael_front_read_locked(struct uio *u){(void)u;assert(0);return EIO;}
++""" + selector)
+ code=r'''
+ #include <stdint.h>
+ #include <stddef.h>
+@@ -27,7 +44,9 @@ code=r'''
+ #define MIN(a,b) ((a)<(b)?(a):(b))
+ typedef uintptr_t vm_offset_t;
+ typedef char *caddr_t;
++#ifndef __APPLE__
+ typedef long user_ssize_t;
++#endif
+ static vm_offset_t keep,frames;static uint64_t keep_bytes;
+ static bool camdev_made,broken,ios_open;
+ static unsigned locks,captures,fail,txns,fail_txn;
+@@ -100,6 +119,7 @@ static uint64_t mock_ms;
+ static uint64_t ios_ms(void){return mock_ms;}
+ static bool PE_parse_boot_argn(const char *n,void *p,size_t z){
+  assert(z==4);if(!strcmp(n,"cam_warmup")){*(uint32_t *)p=mock_warmup;return mock_warmup!=0;}
++ if(!strcmp(n,"cam_front_session"))return false;
+  assert(!strcmp(n,"loader_return_after"));*(uint32_t *)p=300;return true;
+ }
+ ''' + abi + r'''
+diff --git a/tools/check-raphael-sensor.py b/tools/check-raphael-sensor.py
+index ad8583d..a90a076 100644
+--- a/tools/check-raphael-sensor.py
++++ b/tools/check-raphael-sensor.py
+@@ -46,7 +46,7 @@ static union { uint32_t align; uint8_t data[1704]; } buffer;
+ static struct raphael_i2c_bus bus;
+ static void reset(void){memset(reg,0,sizeof(reg));reg[0x16]=5;reg[0x17]=0x86;calls=fail_at=on_writes=off_writes=0;bad_id=bad_readback=false;}
+ static void fixture(void) {
+-    struct raphael_sensor_header h={"R586TB01",1704,4000,3000,0x3210,4,459520000,8976,3064,14,30010,3,199,6,0};
++    struct raphael_sensor_header h={{'R','5','8','6','T','B','0','1'},1704,4000,3000,0x3210,4,459520000,8976,3064,14,30010,3,199,6,0};
+     memcpy(buffer.data,&h,sizeof(h));
+     struct raphael_sensor_stage *p=(void*)(buffer.data+64);
+     struct raphael_sensor_entry *e=(void*)(p+6);
+diff --git a/tools/check-raphael-session.py b/tools/check-raphael-session.py
+index b07ee3c..f10efaa 100644
+--- a/tools/check-raphael-session.py
++++ b/tools/check-raphael-session.py
+@@ -22,7 +22,9 @@ code=r'''
+ #include <assert.h>
+ #include <errno.h>
+ #include <time.h>
++#ifndef __unused
+ #define __unused __attribute__((unused))
++#endif
+ #define bzero(p,n) memset(p,0,n)
+ #define PAGE_SIZE 16384
+ #define PAGE_MASK 16383
+diff --git a/tools/check-raphael-smmu.py b/tools/check-raphael-smmu.py
+index f37b34c..08a8b38 100644
+--- a/tools/check-raphael-smmu.py
++++ b/tools/check-raphael-smmu.py
+@@ -5,6 +5,11 @@ import subprocess
+ import tempfile
+ root=Path(__file__).resolve().parents[1]
+ source=(root/'xnu/files/bsd/dev/hakios.raphael-smmu.h').read_text()
++# Apple Silicon also defines __aarch64__. Route stores through the simulated MMIO bus.
++assert source.count('#if defined(__aarch64__)') == 1
++source=source.replace('#if defined(__aarch64__)', '#if 0 /* host MMIO fixture */')
++engine=(root/'xnu/files/bsd/dev/hakios.raphael-front-engine.h').read_text()
++source+='\n'+engine[engine.index('static bool\nraphael_front_smmu_owned('):engine.index('enum { RAPHAEL_FRONT_REG_COUNT')]
+ code=r'''
+ #include <stdint.h>
+ #include <stdbool.h>
+@@ -83,19 +88,19 @@ static void restored(struct raphael_smmu *s){
+ int main(void){
+     reset();struct raphael_smmu s={0};
+     assert(raphael_smmu_begin(&s,0xabc000));unsigned n=writes;
+-    assert(s.context==4&&s.match==1&&s.ready&&raphael_smmu_owned(&s));
++    assert(s.context==4&&s.match==1&&s.ready&&raphael_front_smmu_owned(&s,0xabc000));
+     /* A Wi-Fi-style allocator sees our valid route and excludes our CB. */
+     bool used[256]={0};
+     for(unsigned i=0;i<16;i++)if(mem[(0x800+4*i)/4]>>31)used[mem[(0xc00+4*i)/4]&255]=true;
+     assert(used[s.context]);
+     /* An unrelated live mapping neither changes our lease nor gets restored. */
+     mem[0x808/4]=0x80000c00;mem[0xc08/4]=7;
+-    assert(raphael_smmu_owned(&s));
++    assert(raphael_front_smmu_owned(&s,0xabc000));
+     mem[0x808/4]=original[0x808/4];mem[0xc08/4]=original[0xc08/4];
+     const unsigned ownership_regs[]={0x804,0xc04,0x1010,0x1810,0x84000,0x84020,0x84024};
+     for(unsigned i=0;i<7;i++){
+         unsigned at=ownership_regs[i]/4;uint32_t saved=mem[at];unsigned before=writes;
+-        mem[at]^=1;assert(!raphael_smmu_owned(&s)&&writes==before);mem[at]=saved;
++        mem[at]^=1;assert(!raphael_front_smmu_owned(&s,0xabc000)&&writes==before);mem[at]=saved;
+     }
+     assert(mem[0x804/4]==0x86200840u&&mem[0xc04/4]==4);
+     assert(mem[(0x84000+0x20)/4]==0xabc000&&mem[(0x84000+0x24)/4]==(4u<<16));

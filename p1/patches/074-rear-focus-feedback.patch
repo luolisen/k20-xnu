@@ -1,0 +1,171 @@
+--- a/tools/check-camera-af-range.py
++++ b/tools/check-camera-af-range.py
+@@ -34,8 +34,9 @@
+  assert(c->a>=minimum&&c->a<=maximum);position=c->a;moves++;return size;
+ }
+ #define write my_write
+-static float isp_sharpness(const struct hakios_camera_frame *f,const uint8_t *raw,
+- float x,float y,float w,float h,float *level){
++static float isp_focus_measure(const struct hakios_camera_frame *f,const uint8_t *raw,
++ float x,float y,float w,float h,float *level,int64_t *peak_sum){
++ *peak_sum=position;
+  (void)f;(void)raw;(void)x;(void)y;(void)w;(void)h;*level=1;
+  float distance=(float)position-(float)peak;
+  return 100.0f/(1+distance*distance/2000.0f);
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -148,7 +148,7 @@
+  */
+ enum {
+ 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
+-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
++	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_AF_STABLE, MD_PEAK_SUM, MD_KEYS
+ };
+ static const char *const md_names[MD_KEYS] = {
+ 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
+@@ -157,7 +157,7 @@
+ 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
+ 	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AELocked",
+ 	"kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked", "kFigCaptureStreamMetadata_AFLocked",
+-	"kFigCaptureStreamMetadata_ZoomFactor",
++	"kFigCaptureStreamMetadata_ZoomFactor", "kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
+ };
+ static CFStringRef md_key[MD_KEYS];
+ static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
+@@ -995,9 +995,32 @@
+ 	}
+ }
+ 
++/* 20F66 FigImageControl_Focus reads both AFStatus and AFStable as
++ * CFNumbers and checks for a FocusPeakSumArray before completing a
++ * pending request. Our contrast search measures one real RAW window. */
++struct focus_feedback {
++	bool valid, scanning, stable, locked;
++	int64_t peak;
++};
++
++static void
++focus_metadata(CFMutableDictionaryRef m, const struct focus_feedback *feedback)
++{
++	md_put(m, MD_AF_STATUS, number_i(feedback->valid && feedback->scanning ? 2 : 0));
++	md_put(m, MD_AF_LOCKED, CFRetain(feedback->valid && feedback->locked ? kCFBooleanTrue : kCFBooleanFalse));
++	if (!feedback->valid) return;
++	md_put(m, MD_AF_STABLE, number_i(feedback->stable));
++	CFNumberRef score = number_i(feedback->peak);
++	if (score != NULL) {
++		md_put(m, MD_PEAK_SUM, CFArrayCreate(NULL, (const void **)&score, 1, &kCFTypeArrayCallBacks));
++		CFRelease(score);
++	}
++}
++
+ /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
+ static CFDictionaryRef
+-frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port)
++frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
++    const struct focus_feedback *feedback)
+ {
+ 	CFMutableDictionaryRef m;
+ 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
+@@ -1019,13 +1042,12 @@
+ 	md_put(m, MD_FRAME_RATE, number_f(fps));
+ 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
+ 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
+-	md_put(m, MD_AF_STATUS, number_i(0));
++	focus_metadata(m, feedback);
+ 	md_put(m, MD_FOCUSING, number_i(0));
+ 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
+ 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
+ 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
+ 	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
+-	md_put(m, MD_AF_LOCKED, CFRetain(kCFBooleanFalse));
+ 	/*
+ 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
+ 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
+@@ -1252,6 +1274,7 @@
+ 	uint64_t        unlike_since, steady_since;
+ 	bool            warm_check;
+ 	bool            bounded_driver_ramp;
++	int64_t         frame_peak; /* raw edge energy in this exposure, including frames during a ramp */
+ };
+ /* Rear workers are joined before another is started. A completed search's
+  * position and contrast are a hint, validated against fresh RAW after parking. */
+@@ -1306,6 +1329,9 @@
+ 	if (af->at == 0 && af->target == 0) {
+ 		af->at = af->target = f->focus;         /* (where the kernel put it) */
+ 	}
++	/* Measure this frame even while the motor is moving. Only feed the
++	 * search when its lens epoch matches the actual exposure. */
++	sharpness = isp_focus_measure(f, raw, window[0], window[1], window[2], window[3], &level, &af->frame_peak);
+ 	/* Raphael reports the lens position effective for this completed RAW.
+ 	 * Prefetched older frames must not be scored at the newly requested DAC.
+ 	 * Its two-frame hardware epoch replaces a further arbitrary frame wait. */
+@@ -1321,7 +1347,6 @@
+ 		af_go(device, af, af->target);          /* (the next step of a longer way) */
+ 		return;
+ 	}
+-	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+ 	af->sum_sharpness += sharpness;
+ 	af->sum_level += level;
+ 	if (++af->measured < needed) {
+@@ -1725,7 +1750,21 @@
+ 			pthread_mutex_unlock(&s->lock);
+ 		}
+ 
+-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
++		struct focus_feedback feedback = {
++			.valid = !front && af.bounded_driver_ramp && f->focus >= af.minimum && f->focus <= af.maximum,
++			.scanning = af.now || af.state == AF_CLIMB || af.state == AF_SWEEP || af.state == AF_FINE_SEARCH || af.state == AF_SETTLE,
++			.stable = af.state == AF_WATCH && !af.now && af.at == f->focus && af.target == af.at && af.sharpness > 0,
++			.locked = s->af_locked, .peak = af.frame_peak
++		};
++		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, &feedback);
++#ifdef P1_CAMERA_GESTURES
++		if (feedback.valid && (trace || (s->frames % 15) == 0)) {
++			say("P1 focus feedback: seq=%llu scan=%d stable=%d locked=%d score=%d attached=%d",
++			    (unsigned long long)f->sequence, feedback.scanning, feedback.stable, feedback.locked,
++			    feedback.peak > 0, metadata && md_key[MD_AF_STABLE] && md_key[MD_PEAK_SUM] &&
++			    CFDictionaryContainsKey(metadata, md_key[MD_AF_STABLE]) && CFDictionaryContainsKey(metadata, md_key[MD_PEAK_SUM]));
++		}
++#endif
+ 		uint64_t metadata_done = mach_absolute_time();
+ 
+ 		/*
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -65,7 +65,7 @@
+ }
+ 
+ float
+-isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
++isp_focus_measure(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level, int64_t *peak_sum)
+ {
+ 	enum { BLOCK = 4, MAX_BLOCKS = 512 };
+ 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+@@ -121,7 +121,17 @@
+ 	if (level != NULL) {
+ 		*level = (float)mean;
+ 	}
++	/* The local focus metric sums squared differences between adjacent
++	 * block means. Report the corresponding unnormalised sum of squared
++	 * differences in units of a 32-sample green sum. No second RAW pass. */
++	if (peak_sum != NULL) *peak_sum = (int64_t)(steps * (2 * BLOCK * BLOCK) * (2 * BLOCK * BLOCK));
+ 	return mean > 0 ? (float)(steps / n / (mean * mean)) : 0;
++}
++
++float
++isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
++{
++	return isp_focus_measure(f, raw, x0, y0, x1, y1, level, NULL);
+ }
+ 
+ static inline void lsc_at(const struct isp *isp, float u, float v, float g[3]);
+--- a/userland/src/camera_isp.h
++++ b/userland/src/camera_isp.h
+@@ -98,6 +98,7 @@
+  * the same scene at any exposure the same; and green's mean level there (level, may be NULL).
+  */
+ float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
++float isp_focus_measure(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level, int64_t *peak_sum);
+ /* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
+ void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
+ /* the exposure for the frames to come: true, and the command filled in, when it should change */

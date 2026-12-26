@@ -1,0 +1,48 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2478,6 +2478,7 @@
+ #include "p1-ssc-client.inc"
+ #ifdef P1_SENSOR_INSTANCE
+ #include "p1-light-kernel.inc"
++#include "p1-erm-sensor.inc"
+ #endif
+ #include "p1-srpc-client.inc"
+ 
+--- a/kernel/bsd/dev/hakios.raphael-haptic.h
++++ b/kernel/bsd/dev/hakios.raphael-haptic.h
+@@ -213,15 +213,25 @@
+ 	rh_stop();
+ }
+ 
++#include "p1-erm-worker.inc"
++
+ static void
+ rh_thread(__unused void *parameter,__unused wait_result_t result)
+ {
+-	if (rh_probe() && level>=2 && rh_configure()) {
++	bool probe=rh_probe();
++	if (level==6) {
++		probe=probe && p1_erm_profile();
++		uint64_t deadline=now_us()+180000000ull;
++		while (probe && !rh_leaving && now_us()<deadline && !p1_erm_observe(NULL)) wait_ms(100);
++		probe=probe && !rh_leaving && p1_erm_observe(NULL);
++	}
++	if (probe && level>=2 && !rh_leaving && rh_configure()) {
+ 		say("raphael-haptic: ERM configured, standby readback passed\n");
+ 		if (level==4 && rh_start(16384)) {
+ 			wait_ms(60); rh_stop();
+ 			say("raphael-haptic: bounded 60ms test completed; physical result requires observation\n");
+ 		} else if (level==5) rh_serve();
++		else if (level==6) p1_erm_test();
+ 	}
+ 	if (level!=5 || rh_bad) rh_restore();
+ 	say("raphael-haptic: worker done events=%u capped=%u fault=%u PCM=%llu\n",rh_events,rh_capped,rh_bad,written_frames);
+@@ -233,7 +243,7 @@
+ {
+ 	thread_t thread;
+ 	if (!PE_parse_boot_argn("haptic",&level,sizeof(level)) || !level) return;
+-	if (level>5) level=5;
++	if (level>6) return;
+ 	if (kernel_thread_start(rh_thread,NULL,&thread)==KERN_SUCCESS) thread_deallocate(thread);
+ }
+ 

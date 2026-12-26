@@ -1,0 +1,55 @@
+--- a/kernel/bsd/dev/hakios.raphael-front-preview.h
++++ b/kernel/bsd/dev/hakios.raphael-front-preview.h
+@@ -26,7 +26,10 @@
+ raphael_front_select(uint32_t sensor)
+ {
+     if (sensor != 1 && sensor != 2) return ENODEV;
++    if (sensor==2 && (raphael_motor.fault || raphael_preview_fault || front_hw.retain ||
++        raphael_motor.dirty || front_exit)) return EIO;
+     if (sensor == raphael_selected_sensor) {
++        if (sensor==2 && (!raphael_motor.up || !raphael_motor.ready || !front_enabled)) return EIO;
+         if (sensor==1) rear_stop_requested=false;
+         else front_stop_requested=false;
+         return 0;
+@@ -93,11 +96,18 @@
+     bool ok=rear_done && front_done;
+     /* Drain waits include copies. A failed worker still needs its mechanical
+      * return once sensor teardown has completed. */
+-    if (raphael_motor.up && !front_active) ok=raphael_motor_move(false) && ok;
++    if (raphael_motor.up && front_done && !front_hw.retain) ok=raphael_motor_move(false) && ok;
++    else if (raphael_motor.up) ok=false;
+     if (!rear_done || !front_done) raphael_preview_fault=true;
+     if (raphael_motor.dirty) ok = raphael_motor_restore() && ok;
+-    raphael_selected_sensor = 1;
+-    if (!ok) raphael_motor_emergency_stop();
++    /* Rear selection describes receiver ownership, never the motor's
++     * physical position. Preserve a failed return across all later opens. */
++    if (rear_done && front_done && !front_hw.retain && !raphael_session_hw.retain)
++        raphael_selected_sensor=1;
++    if (!ok) {
++        raphael_motor_emergency_stop();
++        if (raphael_motor.up || raphael_motor.dirty) raphael_motor.fault=true;
++    }
+     lck_mtx_unlock(&raphael_preview_lock);
+     say("raphael-front: close/retract sequence=%u\n", ok);
+ }
+--- a/kernel/bsd/dev/hakios.raphael-front-session.h
++++ b/kernel/bsd/dev/hakios.raphael-front-session.h
+@@ -41,7 +41,6 @@
+         raphael_front_phy_begin(&front_hw.phy) &&
+         raphael_front_engine_map(engine,front_pool,front_pool_bytes,FRAME_ADDRESSES,FRONT_RAW_BYTES);
+     if (ok) ok=raphael_front_engine_share(engine);
+-    if (ok) p1_front_watch_begin();
+     uint32_t crc=ok?rd(csid+CSID_CSI2_RX_CRC):0;
+     if (ok) {
+         wr(ife+IFE_IRQ_CLEAR0,RDI0_SOF); wr(ife+IFE_IRQ_GLOBAL_CLEAR,1);
+@@ -49,6 +48,9 @@
+         __sync_synchronize();
+         ok=!(rd(ife+BUS_IRQ_STATUS1)&WM0_DONE) && raphael_front_start(sensor,bus);
+     }
++    /* Program the sensor first. Start passive sampling immediately before
++     * the polling loop, with no start-stream I2C traffic in that interval. */
++    if (ok) p1_front_watch_begin();
+     lck_mtx_lock(&raphael_preview_lock); front_streaming=ok; lck_mtx_unlock(&raphael_preview_lock);
+     wakeup(&front_queue);
+     say("raphael-front: session=%llu start=%u persistent sensor/PHY, three slots, setup=%llu ms\n",front_number,ok,ios_ms()-began);

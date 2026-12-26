@@ -1,0 +1,22 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4232,6 +4232,7 @@
+ #include "hakios.raphael-probe.h"
+ #include "hakios.raphael-clocks.h"
+ #include "hakios.raphael-i2c.h"
++#include "p1-nfc.inc"
+ #include "p1-hall.inc"
+ #include "hakios.raphael-id-probe.h"
+ #include "hakios.raphael-sensor.h"
+@@ -4271,6 +4272,11 @@
+ hakios_camera_init(void)
+ {
+ 	thread_t thread;
++	uint32_t nfc = 0;
++	if (hakios_is_raphael() && PE_parse_boot_argn("p1_nfc", &nfc, sizeof(nfc))) {
++		p1_nfc_probe(nfc);
++		return;
++	}
+ 
+ 	if (!PE_parse_boot_argn("cam", &level, sizeof(level)) || level == 0) {
+ 		return;

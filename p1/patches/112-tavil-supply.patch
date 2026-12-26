@@ -1,0 +1,103 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2405,6 +2405,25 @@
+ 
+ #include "p1-slim.inc"
+ 
++extern bool hakios_raphael_codec_supply(unsigned, uint32_t [6]);
++extern bool hakios_raphael_camera_rpmh_read(const char *, unsigned, uint32_t *);
++static void
++p1_codec_supply_observe(void)
++{
++    uint32_t vote[3] = {0};
++    bool ok = true;
++    for (unsigned i=0; i<3 && ok; ++i)
++        ok=hakios_raphael_camera_rpmh_read("bobc1",i,&vote[i]);
++    tell("P1supply: vote valid=%u mv=%u enable=%u mode=%u writes=0\n",
++        (unsigned)ok,vote[0],vote[1],vote[2]);
++    for (unsigned i=0; i<2; ++i) {
++        uint32_t sample[6] = {0};
++        bool valid=hakios_raphael_codec_supply(i,sample);
++        tell("P1supply: rail=%u valid=%u type=%u sub=%u status=%u set=%u actual=%u mode=%u writes=0\n",
++            i,(unsigned)valid,sample[0],sample[1],sample[2],sample[3],sample[4],sample[5]);
++    }
++}
++
+ static void
+ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
+ {
+@@ -3288,6 +3307,7 @@
+ 	if (step == STEPS && dsp_started) {
+ 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+ 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
++		if (p1_slim_mode == 6 && hakios_is_raphael()) p1_codec_supply_observe();
+ 		p1_slim_probe();
+ 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
+ 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, hakios.mic.c) */
+@@ -3319,7 +3339,7 @@
+ 	if (hakios_is_raphael()) {
+ 		aoss.size=0x1000;
+ 		uint32_t level = 0;
+-		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 5)
++		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 6)
+ 			p1_slim_mode = level;
+ 	}
+ 	if (last_step == 0) {
+--- a/kernel/bsd/dev/hakios.raphael-bt.c
++++ b/kernel/bsd/dev/hakios.raphael-bt.c
+@@ -814,8 +814,12 @@
+ 	}
+ }
+ 
++/* Shared with the bounded, read-only codec survey. Publish the complete
++ * mapping once, before either client asks a channel for data. */
++static LCK_GRP_DECLARE(raphael_arb_group, "raphael-arb-map");
++static LCK_MTX_DECLARE(raphael_arb_map_lock, &raphael_arb_group);
+ static bool
+-bt_arb_setup(void)
++bt_arb_setup_locked(void)
+ {
+ 	uint32_t version, channels;
+ 
+@@ -851,6 +855,41 @@
+ 	}
+ 	arb_ready = true;
+ 	return true;
++}
++
++static bool
++bt_arb_setup(void)
++{
++    lck_mtx_lock(&raphael_arb_map_lock);
++    bool ready = bt_arb_setup_locked();
++    lck_mtx_unlock(&raphael_arb_map_lock);
++    return ready;
++}
++
++/* PM8150 and PM8150L register groups verified by tavil_supply.py. Reads
++ * only via the existing shared SPMI observer, never a write-channel map.
++ * This is a raw survey. Do not infer an enable state from the request. */
++bool hakios_raphael_codec_supply(unsigned i, uint32_t sample[6]);
++bool
++hakios_raphael_codec_supply(unsigned i, uint32_t sample[6])
++{
++    if (i > 1 || !sample || !hakios_is_raphael() || !bt_arb_setup()) return false;
++    struct bt_rail rail = { .ppid = i ? 0x5a0 : 0x11d, .name = "codec survey" };
++    uint8_t type[2], status, voltage[4], mode;
++    bt_find_channel(&rail);
++    if (!rail.pmic.found || rail.pmic.channel >= g_arb_channels ||
++        bt_spmi_read(&rail.pmic, PMIC_REG_TYPE, type, 2)) return false;
++    sample[0] = type[0];
++    sample[1] = type[1];
++    if (type[0] != (i ? 0x29 : 3) || type[1] != (i ? 5 : 10)) return false;
++    if (bt_spmi_read(&rail.pmic, PMIC_REG_STATUS1, &status, 1) ||
++        bt_spmi_read(&rail.pmic, PMIC_REG_VSET, voltage, 4) ||
++        bt_spmi_read(&rail.pmic, PMIC_REG_MODE, &mode, 1)) return false;
++    sample[2] = status;
++    sample[3] = voltage[0] | ((uint32_t)voltage[1] << 8);
++    sample[4] = voltage[2] | ((uint32_t)voltage[3] << 8);
++    sample[5] = mode;
++    return true;
+ }
+ 
+ static bool

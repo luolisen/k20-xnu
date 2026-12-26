@@ -1,0 +1,228 @@
+--- a/tools/check-camera-af-range.py
++++ b/tools/check-camera-af-range.py
+@@ -26,24 +26,101 @@
+ typedef struct { uint32_t numer,denom; } mach_timebase_info_data_t;
+ static int mach_timebase_info(mach_timebase_info_data_t *t){t->numer=t->denom=1;return 0;}
+ ''' + timing + abi + r'''
+-static unsigned position,minimum,maximum,moves,peak;
++static unsigned position,minimum,maximum,moves,peak,reject;
+ static int say(const char *s,...){(void)s;return 0;}
+ static ssize_t my_write(int fd,const void *p,size_t size){
+  (void)fd;const struct hakios_camera_command *c=p;
+  assert(size==sizeof(*c)&&c->command==HAKIOS_CAMERA_FOCUS);
+- assert(c->a>=minimum&&c->a<=maximum);position=c->a;moves++;return size;
++ assert(c->a>=minimum&&c->a<=maximum);if(reject){reject=0;return -1;}position=c->a;moves++;return size;
+ }
+ #define write my_write
+ static float isp_focus_measure(const struct hakios_camera_frame *f,const uint8_t *raw,
+  float x,float y,float w,float h,float *level,int64_t *peak_sum){
+- *peak_sum=position;
++ *peak_sum=f->focus;
+  (void)f;(void)raw;(void)x;(void)y;(void)w;(void)h;*level=1;
+- float distance=(float)position-(float)peak;
++ float distance=(float)f->focus-(float)peak;
+  return 100.0f/(1+distance*distance/2000.0f);
+ }
+ '''
+ main = r'''
++/* Deterministic test lens, not a scene or a measured actuator model.
++ * Make each accepted command effective only on the third subsequent RAW,
++ * including the driver's two-exposure guard. Drop a companion or introduce
++ * a new window during the overlap to exercise both recovery paths. */
++struct outcome {
++ unsigned frames,final,count,commands[64],overlaps;
++};
++static struct outcome run_lens(unsigned origin,unsigned goal,unsigned gain,int serial,int fault) {
++ struct af a={.state=AF_STEADY,.now=true,.sweep=true,.serial_search=serial};
++ struct hakios_camera_frame f={.sensor=1,.gain=gain,.gain_unity=256};
++ f.reserved[0]=HAKIOS_CAMERA_FOCUS_RANGE_MAGIC;f.reserved[1]=180;f.reserved[2]=579;
++ minimum=180;maximum=579;peak=goal;position=origin;moves=0;
++ unsigned applied=origin,effective=0,changed=0;
++ float window[4]={0,0,1,1};
++ struct outcome o={0};
++ for(unsigned k=1;k<320;k++) {
++  if(effective && k>=effective){applied=position;effective=0;}
++  if(a.queued_dac && !changed && fault==1) {
++   /* Lose the one remaining sample at this DAC. */
++   assert(effective>k);k=effective;applied=position;effective=0;changed=1;
++  }
++  if(a.queued_dac && !changed && fault==2) {
++   af_new_window(&a);a.now=true;a.state=AF_STEADY;a.sweep=true;
++   assert(a.at==position && a.target==position && !a.queued_dac &&
++          !a.measured && a.sum_level==0 && a.sum_sharpness==0);
++   window[0]=0.35f;window[2]=0.5f;peak=579-(goal-180);changed=1;
++  }
++  f.sequence=k;f.focus=applied;f.time=66666667ull*k;
++  unsigned before=moves,prev=a.queued_dac;
++  if(!serial && fault==3 && !changed && a.state==AF_SWEEP && !a.measured && a.at==applied)
++   {reject=1;changed=1;}
++  af_frame(1,&a,&f,NULL,window,false);
++  if(!prev && a.queued_dac)o.overlaps++;
++  /* Duplicate or out-of-order feedback must not score, queue or complete twice. */
++  struct af saved=a;unsigned issued=moves;
++  af_frame(1,&a,&f,NULL,window,false);
++  if(k>1){f.sequence=k-1;af_frame(1,&a,&f,NULL,window,false);}
++  assert(moves==issued && a.at==saved.at && a.measured==saved.measured &&
++         a.state==saved.state && a.queued_dac==saved.queued_dac &&
++         a.best_sharpness==saved.best_sharpness && a.steps==saved.steps);
++  if(before!=moves){
++   assert(moves==before+1 && !effective && o.count<64);
++   o.commands[o.count++]=position;
++   if(applied!=position)effective=k+3;
++  }
++  if(a.state==AF_WATCH && !a.now){
++   assert(!effective && !a.queued_dac && !a.measured && applied==a.at &&
++          position==applied && a.at==a.target && abs((int)applied-(int)peak)<=24);
++   assert(!fault || changed);
++   if(fault==1)assert(a.serial_search && a.missed_pairs==1);
++   if(fault==3)assert(a.queue_rejects==1);
++   if(!fault)assert(a.paired_moves==o.overlaps && !a.missed_pairs && !a.queue_rejects);
++   o.frames=k;o.final=applied;return o;
++  }
++ }
++ assert(!"AF search did not finish");return o;
++}
++static void compare_epochs(void) {
++ unsigned count=0,saved=0,steps=0;
++ for(unsigned start=0;start<3;start++)for(unsigned goal=180;goal<=579;goal++){
++  unsigned origin=start==0?180:start==1?381:579;
++  for(unsigned light=0;light<2;light++){
++   unsigned gain=light?256:4096;
++   struct outcome baseline=run_lens(origin,goal,gain,1,0);
++   struct outcome queued=run_lens(origin,goal,gain,0,0);
++   assert(queued.final==baseline.final && queued.count==baseline.count);
++   for(unsigned i=0;i<queued.count;i++)assert(queued.commands[i]==baseline.commands[i]);
++   if(light)assert(!queued.overlaps && queued.frames==baseline.frames);
++   else assert(queued.overlaps && queued.frames<baseline.frames);
++   count++;saved+=baseline.frames-queued.frames;steps+=queued.count;
++  }
++ }
++ for(unsigned fault=1;fault<=3;fault++)
++  for(unsigned goal=180;goal<=579;goal+=7)(void)run_lens(381,goal,4096,0,fault);
++ printf("AF pipeline: %u serial comparisons, %u matching commands, %u simulated frames saved, 174 fault/window runs passed\n",count,steps,saved);
++}
+ int main(void){
++ compare_epochs();
+  const unsigned peaks[]={180,360,579};
+  for(unsigned kind=0;kind<2;kind++)for(unsigned k=0;k<3;k++){
+   struct af af={.now=true,.sweep=true};
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1376,6 +1376,10 @@
+ 	uint64_t        unlike_since, steady_since;
+ 	bool            warm_check;
+ 	bool            bounded_driver_ramp;
++	uint32_t        queued_dac;       /* next deterministic command already accepted, not yet scored */
++	bool            serial_search;    /* lost a companion exposure: serialize this search */
++	uint64_t        last_sequence;
++	unsigned        paired_moves, missed_pairs, queue_rejects;
+ 	int64_t         frame_peak; /* raw edge energy in this exposure, including frames during a ramp */
+ };
+ /* Rear workers are joined before another is started. A completed search's
+@@ -1397,12 +1401,54 @@
+ 	 * (written at a frame's end, the next one's exposure has begun): one frame let go by before a
+ 	 * measurement, none on the way.
+ 	 */
+-	if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) return;
++	if (af->queued_dac && af->queued_dac == c.a) {
++		/* The second exposure was scored at the previous, confirmed DAC. */
++		af->paired_moves++;
++		af->queued_dac = 0;
++	} else {
++		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) return;
++		af->queued_dac = 0;
++	}
+ 	af->at = c.a;
+ 	af->wait = af->at == af->target ? 1 : 0;
+ 	af->steps++;
+ 	af->sum_sharpness = af->sum_level = 0;
+ 	af->measured = 0;
++}
++
++/* Only the calibrated rear sensor publishes the effective DAC of each
++ * exposure. In the dark it takes two samples per point. If the next move
++ * cannot depend on the second sample, ask for it one frame early. The
++ * driver still applies its full ramp, readback and two-frame exclusion.
++ * Do not overlap the decision at a sweep boundary or after a decline. */
++static void
++af_queue_next(int device, struct af *af)
++{
++	if (!af->bounded_driver_ramp || af->serial_search || af->queued_dac || af->measured != 1)
++		return;
++	int next;
++	if (af->state == AF_SWEEP && !af->worse) {
++		next = (int)af->at + af->way * AF_STEP;
++	} else if (af->state == AF_FINE_SEARCH && af->at + AF_FINE <= af->fine_to) {
++		next = (int)af->at + AF_FINE;
++	} else return;
++	if (next < (int)af->minimum || next > (int)af->maximum || next == (int)af->at) return;
++	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FOCUS, .a = (uint32_t)next };
++	if (write(device, &c, sizeof(c)) == (ssize_t)sizeof(c)) af->queued_dac = c.a;
++	else af->queue_rejects++;
++}
++
++static void
++af_new_window(struct af *af)
++{
++	/* A superseding request waits for an outstanding motor move. Nothing
++	 * from the previous region contributes to its first measurement. */
++	if (af->queued_dac) af->at = af->target = af->queued_dac;
++	af->queued_dac = 0;
++	af->serial_search = false;
++	af->paired_moves = af->missed_pairs = af->queue_rejects = 0;
++	af->measured = 0;
++	af->sum_sharpness = af->sum_level = 0;
+ }
+ 
+ static void
+@@ -1437,7 +1483,19 @@
+ 	/* Raphael reports the lens position effective for this completed RAW.
+ 	 * Prefetched older frames must not be scored at the newly requested DAC.
+ 	 * Its two-frame hardware epoch replaces a further arbitrary frame wait. */
++	if (af->queued_dac && !position_feedback) return;
+ 	if (position_feedback) {
++		if (f->sequence && f->sequence <= af->last_sequence) return;
++		af->last_sequence = f->sequence;
++		if (af->queued_dac && f->focus == af->queued_dac) {
++			/* Missed the second exposure. Return and remeasure both;
++			 * never average two DACs or complete at the advanced lens. */
++			af->serial_search = true;
++			af->missed_pairs++;
++			uint32_t retry = af->at;
++			af_go(device, af, retry);
++			return;
++		}
+ 		if (f->focus != af->at) return;
+ 		af->wait = 0;
+ 	}
+@@ -1452,6 +1510,7 @@
+ 	af->sum_sharpness += sharpness;
+ 	af->sum_level += level;
+ 	if (++af->measured < needed) {
++		af_queue_next(device, af);
+ 		return;
+ 	}
+ 	sharpness = af->sum_sharpness / af->measured;
+@@ -1592,6 +1651,11 @@
+ 			raphael_saved_focus = af->at;
+ 			raphael_saved_sharpness = sharpness; raphael_saved_level = level;
+ 		}
++#ifdef P1_CAMERA_GESTURES
++		if (position_feedback)
++			say("P1 AF pipeline: paired=%u missed=%u rejected=%u steps=%u dac=%u",
++			    af->paired_moves, af->missed_pairs, af->queue_rejects, af->steps, af->at);
++#endif
+ 		say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+ 		return;
+ 	}
+@@ -1842,9 +1906,7 @@
+ 				rear_warm_starting = false;
+ 				af.warm_check = false;
+ 			}
+-			/* A dark exposure may have one pending sample from the previous window. */
+-			af.measured = 0;
+-			af.sum_sharpness = af.sum_level = 0;
++			af_new_window(&af);
+ 			/* (whatever it was doing: at once, from the next frame) */
+ 			af.state = AF_STEADY;
+ 			af.now = true;

@@ -1,0 +1,97 @@
+--- a/kernel/bsd/dev/hakios.raphael-tfa.h
++++ b/kernel/bsd/dev/hakios.raphael-tfa.h
+@@ -175,7 +175,7 @@
+ 	 * slots AND 32-bit receive size. POR receive size is only 16 bits. */
+ 	if(!rtfa_update(0x20,0xf000,0x2000)||!rtfa_update(0x21,0x01f0,0x01f0)||
+ 	    !rtfa_update(0x22,0x007c,0x007c)) goto fail;
+-	/* Hardware ready, but amplifier off; source follows pinned tfa_dev_set_state. */
++	/* The device manager can assert AMPE after PWDN is cleared. */
+ 	if(!rtfa_update(0,0x0009,1)||!rtfa_update(1,0x0004,4)||!rtfa_update(0,1,0)) goto fail;
+ 	for(unsigned n=0;n<50;n++) {
+ 		if(!rtfa_get(0x11,&flags)) goto fail;
+@@ -183,7 +183,7 @@
+ 		sleep_ms(2);
+ 	}
+ 	if(!(flags&0x0080)) {say("tfa9874: clocks not stable, status=%#x\n",flags);goto fail;}
+-	(void)rtfa_get(0x10,&flags); /* clear POR's sticky flags before monitoring */
++	if(!rtfa_get(0x10,&flags)) goto fail; /* clear sticky reset status */
+ 	rtfa_prepared=true;
+ 	static const uint8_t route_regs[]={0,1,2,0x20,0x21,0x22,0x23,0x26,0x61};
+ 	for (unsigned n=0; n<sizeof(route_regs); n++) {
+@@ -191,7 +191,9 @@
+ 		if (!rtfa_get(route_regs[n],&value)) goto fail;
+ 		say("tfa9874: prepared route reg=%#x value=%#x\n",route_regs[n],value);
+ 	}
+-	say("tfa9874: 0x0c74 optimal + board speaker configuration read back; clocks stable; AMPE=0\n");
++	if(!rtfa_get(0,&flags)) goto fail;
++	say("tfa9874: 0x0c74 optimal + board speaker configuration read back; clocks stable; AMPE=%u\n",
++	    (flags>>3)&1u);
+ 	return true;
+ fail:
+ 	say("tfa9874: preparation failed; no tone\n");rtfa_shutdown();return false;
+@@ -201,7 +203,17 @@
+ 	uint16_t status=0,state=0;
+ 	if(!rtfa_prepared||!rtfa_update(0,0x0009,0x0008)) return false;
+ 	rtfa_on=true;sleep_ms(20);
+-	if(!rtfa_get(0x11,&status)||!rtfa_get(0x14,&state)) {rtfa_shutdown();return false;}
++	/* TFA9874 SWS, AMPS and CLKS are independent of the control word.
++	 * Require real engagement and a stable clock before reporting success. */
++	for (unsigned n=0; n<20; n++) {
++		if (!rtfa_get(0x11,&status)) {rtfa_shutdown();return false;}
++		if ((status&0x6080)==0x6080) break;
++		sleep_ms(2);
++	}
++	if((status&0x6080)!=0x6080 || !rtfa_get(0x14,&state)) {
++		say("tfa9874: missing engagement, status=%#x\n",status);
++		rtfa_shutdown();return false;
++	}
+ 	say("tfa9874: AMPE requested, status=%#x state=%#x; physical sound still needs confirmation\n",status,state);
+ 	return true;
+ }
+--- a/kernel/bsd/dev/hakios.sound.c
++++ b/kernel/bsd/dev/hakios.sound.c
+@@ -1314,7 +1314,7 @@
+ 			    generation, muted, extra, raphael_pcm_gain);
+ 			if (muted && on) {rtfa_shutdown(); on = guard_on = false;}
+ 		}
+-		if (!on && !given_up && !muted && sounded && now - sounded < 100000) {
++		if (!on && !given_up && !muted && sounded && now >= sounded && now - sounded < 100000) {
+ 			if (!rtfa_prepare() || !rtfa_start_amp()) {
+ 				rtfa_shutdown(); raphael_pcm_gain = 0; given_up = true;
+ 				say("sound: raphael amplifier start failed; media muted\n");
+@@ -1324,7 +1324,7 @@
+ 				uint32_t toggles, highs;
+ 				pin_activity(139, "QUAT SD0 media data", &toggles, &highs);
+ 			}
+-		} else if (on && now - sounded > QUIET_BEFORE_OFF_US) {
++		} else if (on && now >= sounded && now - sounded > QUIET_BEFORE_OFF_US) {
+ 			rtfa_shutdown(); on = guard_on = false;
+ 			say("sound: raphael media idle, amplifier off\n");
+ 		} else if (on && now - last_look >= 200000) {
+@@ -1401,7 +1401,7 @@
+ 				    "them %u ms after it was made, behind the periods queued at the DSP\n", (last_look - sounded) / 1000,
+ 				    PERIODS * PERIOD_FRAMES / 48);
+ 			}
+-		} else if (on && now - sounded > QUIET_BEFORE_OFF_US) {
++		} else if (on && now >= sounded && now - sounded > QUIET_BEFORE_OFF_US) {
+ 			say_when("three seconds of silence: the amplifiers are stopped");
+ 			say("sound: what iOS wrote while they were on peaked at %u%% of full scale (%u)\n", ios_peak * 100 / 32768,
+ 			    ios_peak);
+@@ -1536,13 +1536,14 @@
+ 	if (level == 4) {
+ 		thread_t feeder;
+ 
+-		announce("the amplifiers, set up from Android's Music profile, powered down until iOS plays");
+-		if (!(hakios_is_raphael() ? rtfa_prepare() : hakios_speaker_prepare(acf, acf_size))) {
++		/* MANSCONF may automatically engage AMPE as PWDN falls. Only do a
++		 * read probe here, defer the operating state to non-silent media. */
++		announce("checking the speaker before starting the media worker");
++		if (!(hakios_is_raphael() ? rtfa_probe() : hakios_speaker_prepare(acf, acf_size))) {
+ 			goto out;
+ 		}
+ 		if (acf != NULL) hakios_adsp_fw_free(acf, acf_size);
+ 		acf = NULL;
+-		if (hakios_is_raphael()) rtfa_shutdown();
+ 		feeder_runs = true;
+ 		if (kernel_thread_start(feeder_thread, NULL, &feeder) != KERN_SUCCESS) {
+ 			feeder_runs = false;

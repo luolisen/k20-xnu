@@ -1,0 +1,13 @@
+--- a/kernel/bsd/dev/hakios.camera.c
++++ b/kernel/bsd/dev/hakios.camera.c
+@@ -4281,6 +4281,10 @@
+ 				else if (hall == 7) { (void)p1_wave_test(); return; }
+ 				else if (hall == 8) { (void)p1_field_track(); return; }
+ 				else if (hall == 9) { (void)p1_loopback(); return; }
++				else if (hall == 13) {
++					if (raphael_preview_init()) (void)p1_oem_retract_once();
++					return;
++				}
+ 				else if (hall == 12) {
+ 					if (raphael_preview_init()) (void)p1_oem_roundtrip();
+ 					return;

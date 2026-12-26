@@ -1,0 +1,266 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1302,6 +1302,18 @@
+ 	uint64_t prepared = mach_absolute_time();
+ 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+ 	uint64_t rendered = mach_absolute_time();
++    if (trace && frame_isp.dark.strength>0 && !strcmp(out->name,"PrimaryScaler") &&
++        pf!=PF_BGRA && CVPixelBufferGetPlaneCount(pb)==2 &&
++        CVPixelBufferGetHeightOfPlane(pb,0)>=height && CVPixelBufferGetHeightOfPlane(pb,1)>=height/2) {
++        struct isp_shadow_sample q;
++        if (isp_dark_sample(&frame_isp,f,raw,CVPixelBufferGetBaseAddressOfPlane(pb,0),
++            CVPixelBufferGetBytesPerRowOfPlane(pb,0),CVPixelBufferGetBaseAddressOfPlane(pb,1),
++            CVPixelBufferGetBytesPerRowOfPlane(pb,1),width,height,pf==PF_420V,&q))
++            say("P1dark: seq=%llu k=%u mix=%u n=%u y=%u/%u c=%u/%u hi=%u/%u max=%u/%u",
++                (unsigned long long)f->sequence,(unsigned)frame_isp.dark.knee,
++                (unsigned)(1000*frame_isp.dark.strength+.5f),q.pixels,q.y_sum[0],q.y_sum[1],
++                q.chroma_abs[0],q.chroma_abs[1],q.above[0],q.above[1],q.maximum[0],q.maximum[1]);
++    }
+ 	isp_preview_lsc_release(&frame_isp);
+ 	if (trace && lsc_cached) say("Raphael preview LSC cache: width=%u height=%u prepare=%.2f ms",
+ 	    width, height, camera_interval_ms(began, prepared));
+@@ -1992,6 +2004,7 @@
+ #endif
+ #endif
+ 		isp_measure(&isp, f, raw, &st);
++		isp_dark_update(&isp, f, &st);
+ 		isp_awb(&isp, &st);
+ 		uint64_t measured = mach_absolute_time();
+ #ifdef P1_CAMERA_CPU
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -3,7 +3,7 @@
+  * cell, the nearest cell for each pixel of the picture (previews), or every pixel by bilinear
+  * demosaic (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
+  * colour, when there is one), the white balance's and AE's gains, the colour matrix (identity until
+- * one is set), sRGB's curve. Grey-world white balance; no noise reduction yet. The colour matrix and
++ * one is set), sRGB's curve. Grey-world white balance; a soft RAW noise floor at high gain. The colour matrix and
+  * the lens shading can come from the camera's own tuning (isp_load_tuning(), isp_tune()).
+  */
+ #include <fcntl.h>
+@@ -143,6 +143,7 @@
+ 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 };
+ 	float gains[3] = { 1, 1, 1 };
+ 	int r, b;
++    bool noise = f->sensor == 1 && f->black == 64 && f->gain_max && f->gain == f->gain_max;
+ 
+ 	memset(s, 0, sizeof(*s));
+ 	cell_places(f->bayer, &r, &b);
+@@ -158,6 +159,11 @@
+ 				g += i != r && i != b ? v[i] : 0;
+ 				top_v = v[i] > top_v ? v[i] : top_v;
+ 			}
++			if (noise) {
++                unsigned a = (r == 0 || r == 3) ? 1 : 0;
++                unsigned delta = (unsigned)abs(v[a] - v[3-a]);
++                ++s->green_delta[delta < 15 ? delta : 15];
++            }
+ 			g /= 2;
+ 			sum[0] += v[r];
+ 			sum[1] += g;
+@@ -273,6 +279,12 @@
+ 		gain = (uint32_t)(g * f->gain_unity);
+ 	}
+ 	isp->digital = (float)digital;
++    /* At the rear sensor ceiling, the requested digital gain may still
++     * change. Do not write the same exposure triplet every single frame. */
++    if (f->sensor == 1 && isp->asked && frame_lines && frame_lines == f->frame_lines &&
++        lines == f->exposure_lines && gain == f->gain && frame_lines == isp->asked_frame_lines) {
++        return false;
++    }
+ 	isp->asked_lines = lines;
+ 	isp->asked_gain = gain;
+ 	isp->asked_frame_lines = frame_lines;
+@@ -403,6 +415,7 @@
+  * (per 10-bit step above black): out[c] = sum over j of m[c][j] * value[j] (each value lens-shaded).
+  */
+ struct pipe {
++    struct isp_dark dark;
+ 	float           m[3][3];
+ 	bool            identity;
+ 	const uint8_t  *gamma;
+@@ -411,6 +424,7 @@
+ static void
+ pipe_init(const struct isp *isp, struct pipe *p)
+ {
++	p->dark = isp->dark;
+ 	p->identity = true;
+ 	p->gamma = isp->preview ? isp->preview_gamma : isp->gamma;
+ 	for (int c = 0; c < 3; c++) {
+@@ -419,6 +433,41 @@
+ 			p->identity = p->identity && (c == j ? isp->ccm[c][j] == 1 : isp->ccm[c][j] == 0);
+ 		}
+ 	}
++}
++
++/* Only the rear RAW10 path at the analog ceiling. The 99.9th percentile
++ * of |Gr-Gb| estimates the low-signal noise envelope without assuming a
++ * fixed noise sigma. Fade out well below 1% of linear white. A scene with
++ * measurable colour or no paired noise passes unchanged. These are ISP
++ * tuning parameters, not sensor register or black-level adjustments. */
++void
++isp_dark_update(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s)
++{
++    isp->dark = (struct isp_dark){0};
++    if (f->sensor!=1 || f->format!=1 || f->black!=64 || f->width!=4000 || f->height!=3000 ||
++        f->stride!=5008 || !f->gain_max || f->gain!=f->gain_max || s->cells<1024) return;
++    double mean=fmax(s->mean[1], fmax(s->mean[0],s->mean[2]));
++    if (!isfinite(mean) || mean<0 || mean>=5.0) return;
++    unsigned q=0,tail=0;
++    for (int i=15;i>=0;--i) {
++        tail+=s->green_delta[i];
++        if (tail>s->cells/1000) { q=(unsigned)i; break; }
++    }
++    if (!q) return;
++    float w=(float)fmin(1.0,(5.0-mean)/3.75);
++    isp->dark.strength=w*w*(3.f-2.f*w);
++    isp->dark.knee=(float)(q>8?9:q+1);
++}
++
++/* Use a common scale before colour amplification so coloured highlights
++ * keep their hue. Beyond twice the knee, every component is unchanged. */
++static inline float
++shadow_scale(const struct isp_dark *d,float r,float g,float b)
++{
++    if (d->strength==0) return 1.f;
++    float peak=fmaxf(r,fmaxf(g,b));
++    float x=fminf(1.f,fmaxf(0.f,peak/d->knee-1.f));
++    return 1.f-d->strength*(1.f-x*x*(3.f-2.f*x));
+ }
+ 
+ static inline uint8_t
+@@ -581,9 +630,17 @@
+         float32x4x4_t l=p1_decode(table,g,0),r=p1_decode(table,g,1);
+         float32x4_t inv=vdupq_n_f32(1)-g->blend, v[4];
+         for(unsigned j=0;j<4;j++)v[j]=inv*l.val[j]+g->blend*r.val[j];
++        float32x4_t gmean=(v[1]+v[2])*0.5f;
++        if (p->dark.strength>0) {
++            float32x4_t peak=vmaxq_f32(v[0],vmaxq_f32(gmean,v[3]));
++            float32x4_t one=vdupq_n_f32(1.f);
++            float32x4_t t=vminq_f32(one,vmaxq_f32(vdupq_n_f32(0),peak/vdupq_n_f32(p->dark.knee)-one));
++            float32x4_t scale=one-p->dark.strength*(one-t*t*(vdupq_n_f32(3.f)-2.f*t));
++            v[0]*=scale;gmean*=scale;v[3]*=scale;
++        }
+         float32x4x3_t lo=vld3q_f32(a+3*x),hi=vld3q_f32(b+3*x);
+         float32x4_t red=v[0]*(lo.val[0]*left+hi.val[0]*right);
+-        float32x4_t green=((v[1]+v[2])*0.5f)*(lo.val[1]*left+hi.val[1]*right);
++        float32x4_t green=gmean*(lo.val[1]*left+hi.val[1]*right);
+         float32x4_t blue=v[3]*(lo.val[2]*left+hi.val[2]*right);
+         uint16x4_t ix[3];
+         for(unsigned k=0;k<3;k++)
+@@ -743,7 +800,8 @@
+ 				if (map) preview_lsc_at(map, x, iy, ly, gains);
+ 				else lsc_at(isp, cells_w > 1 ? (float)cx0 / (cells_w - 1) : 0, v_at, gains);
+ 			}
+-			pixel(&p, c[0] * gains[0], c[1] * gains[1], c[2] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
++			float scale=shadow_scale(&p.dark,c[0],c[1],c[2]);
++            pixel(&p, c[0] * scale * gains[0], c[1] * scale * gains[1], c[2] * scale * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+ 		}
+ 		return;
+ 	}
+@@ -768,7 +826,8 @@
+ 			if (map) preview_lsc_at(map, x, iy, ly, gains);
+ 			else lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
+ 		}
+-		pixel(&p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
++		float scale=shadow_scale(&p.dark,v[r],g*0.5f,v[b]);
++        pixel(&p, v[r] * scale * gains[0], g * 0.5f * scale * gains[1], v[b] * scale * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+ 	}
+ }
+ 
+@@ -813,6 +872,47 @@
+ 	}
+ }
+ 
++/* Compare a few intact row pairs of the locked CVPixelBuffer against
++ * the same RAW, crop, tone curve, gains and colour transform without the
++ * filter. Return aggregate statistics only, never pixels or image hashes. */
++bool
++isp_dark_sample(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
++    const uint8_t *y, size_t sy, const uint8_t *uv, size_t sc, uint32_t w, uint32_t h,
++    bool video, struct isp_shadow_sample *out)
++{
++    if (!isp->preview || !isp->dark.strength || !y || !uv || !out || !raw || !w ||
++        w>1920 || (w&1) || h<16 || h>1128 || (h&1) || sy<w || sc<w ||
++        sy>SIZE_MAX/h || sc>SIZE_MAX/h) return false;
++    uint8_t *scratch=malloc((size_t)w*9);
++    if (!scratch) return false;
++    *out=(struct isp_shadow_sample){0};
++    struct isp ref=*isp;
++    ref.dark=(struct isp_dark){0};
++    uint8_t *p=scratch+6*w, *c=p+2*w;
++    for (unsigned i=1;i<6;i++) {
++        unsigned r=(h*i/6)&~1u;
++        render_line(&ref,f,raw,w,h,r,scratch);
++        render_line(&ref,f,raw,w,h,r+1,scratch+3*w);
++        nv12_pair(scratch,scratch+3*w,w,p,p+w,c,video);
++        for (unsigned j=0;j<2;j++) {
++            const uint8_t *chroma=j ? uv+sc*(r/2) : c;
++            for (unsigned x=0;x<w;x++) {
++                out->chroma_abs[j]+=abs((int)chroma[x]-128);
++                for (unsigned k=0;k<2;k++) {
++                    int value=(j ? y[sy*(r+k)+x] : p[k*w+x])-(video?16:0);
++                    unsigned l=value>0?(unsigned)value:0;
++                    out->y_sum[j]+=l;
++                    out->above[j]+=l>16;
++                    if(l>out->maximum[j])out->maximum[j]=l;
++                }
++            }
++        }
++        out->pixels+=2*w;
++    }
++    free(scratch);
++    return true;
++}
++
+ void
+ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+@@ -920,8 +1020,9 @@
+ 		if (isp->lsc.on) {
+ 			lsc_at(isp, w > 1 ? (float)x / (w - 1) : 0, v_pos, gains);
+ 		}
+-		pixel(p, sum[0] / (n[0] ? n[0] : 1) * gains[0], sum[1] / (n[1] ? n[1] : 1) * gains[1],
+-		    sum[2] / (n[2] ? n[2] : 1) * gains[2], rgb + 3 * x);
++		for (int c=0;c<3;++c) sum[c]/=n[c]?n[c]:1;
++        float scale=shadow_scale(&p->dark,sum[0],sum[1],sum[2]);
++        pixel(p, sum[0] * scale * gains[0], sum[1] * scale * gains[1], sum[2] * scale * gains[2], rgb + 3 * x);
+ 	}
+ }
+ 
+--- a/userland/src/camera_isp.h
++++ b/userland/src/camera_isp.h
+@@ -17,6 +17,7 @@
+ struct isp_stats {
+ 	double          mean[3];        /* R, G, B above black, in 10-bit steps */
+ 	double          bright;         /* the level of green that 1 % of the cells are above */
++	uint32_t        green_delta[16]; /* near-black noise estimate from the two green sites */
+ 	uint32_t        hist[64];       /* green above black, 16 steps a bin */
+ 	uint32_t        cells;
+ 	/*
+@@ -69,7 +70,11 @@
+ 	void            *file;
+ };
+ 
++struct isp_dark {
++    float strength, knee;
++};
+ struct isp {
++    struct isp_dark dark;       /* per-frame filter, upstream of LSC, WB and display transfer */
+ 	float           wb[3];          /* the white balance's gains, green 1 */
+ 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
+ 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
+@@ -95,6 +100,13 @@
+ #endif
+ 
+ void isp_init(struct isp *isp);
++void isp_dark_update(struct isp *, const struct hakios_camera_frame *, const struct isp_stats *);
++struct isp_shadow_sample {
++    uint32_t pixels, y_sum[2], chroma_abs[2], above[2], maximum[2];
++};
++bool isp_dark_sample(const struct isp *, const struct hakios_camera_frame *, const uint8_t *,
++                     const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint32_t, bool,
++                     struct isp_shadow_sample *);
+ /*
+  * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
+  * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,

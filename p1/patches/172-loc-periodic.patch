@@ -1,0 +1,14 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -3752,7 +3752,11 @@
+  * Keep the wire definitions visible to both the owner and host replay. */
+ #include "p1-loc-wire.h"
+ #include "p1-loc-batch.h"
++/* Retain periodic LOC across a per-fix timeout. The QRTR thread
++ * alone may restart a stalled request and only after STOP is acknowledged. */
++#define P1_LOC_PERIODIC_SESSION 1
+ #include "p1-loc.inc"
++#undef P1_LOC_PERIODIC_SESSION
+ 
+ /* ---- the link's thread -------------------------------------------------------------------------------- */
+ 

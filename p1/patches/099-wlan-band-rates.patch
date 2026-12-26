@@ -1,0 +1,17 @@
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -225,6 +225,14 @@
+ int
+ linuxkpi_80211_wiphy_register(struct wiphy *wiphy)
+ {
++	/* cfg80211 wiphy_register() assigns this before the first join.
++	 * ath10k fills the bands[] slots, but leaves sband->band zeroed.
++	 * station_abilities writes supp_rates[sband->band] and ath10k
++	 * consumes supp_rates[channel->band]. They must agree on 5 GHz. */
++	for (unsigned band = 0; band < NUM_NL80211_BANDS; ++band) {
++		struct ieee80211_supported_band *sband = wiphy->bands[band];
++		if (sband != NULL) sband->band = band;
++	}
+ 	return (0);
+ }
+ 

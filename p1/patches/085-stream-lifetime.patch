@@ -1,0 +1,57 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -645,6 +645,9 @@
+ 	_Atomic bool    running;
+ 	_Atomic bool    graph_running;  /* the capture graph has started this stream: frames may be given out */
+ 	bool            worker_started;
++#ifdef P1_CAMERA_LIFETIME
++	uint64_t        worker_serial; /* guarded by p1_stream_gate */
++#endif
+ 	int             torch;
+ 	_Atomic uint64_t frames;
+ 	uint64_t        stills_given;
+@@ -2179,6 +2182,9 @@
+  * stream itself (`graph` true, the FigCaptureStream start method).
+  */
+ static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
++#ifdef P1_CAMERA_LIFETIME
++#include "camera-lifetime.inc"
++#else
+ static OSStatus stream_stop(CMBaseObjectRef o);
+ 
+ static OSStatus
+@@ -2249,6 +2255,8 @@
+ 	return 0;
+ }
+ 
++#endif
++
+ static void
+ add_absent(const void *key, const void *value, void *context)
+ {
+@@ -2309,8 +2317,12 @@
+ static OSStatus
+ stream_invalidate(CMBaseObjectRef o)
+ {
++#ifdef P1_CAMERA_LIFETIME
++	return stream_stop(o);
++#else
+ 	(void)stream_stop(o);
+ 	return 0;
++#endif
+ }
+ 
+ static void
+@@ -2457,7 +2469,12 @@
+ 			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
+ 
+ 			if (st != NULL) {
++#ifdef P1_CAMERA_LIFETIME
++				OSStatus rc = stream_begin(st, false);
++				if (rc) return rc;
++#else
+ 				(void)stream_begin(st, false);
++#endif
+ 			}
+ 		}
+ 	}

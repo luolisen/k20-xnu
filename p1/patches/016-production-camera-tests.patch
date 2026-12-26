@@ -1,0 +1,92 @@
+--- a/tools/check-raphael-session.py
++++ b/tools/check-raphael-session.py
+@@ -8,9 +8,11 @@
+ import subprocess
+ import tempfile
+ root=Path(__file__).resolve().parents[1]
+-dev=root/'xnu/files/bsd/dev'
+-source=(dev/'hakios.raphael-session.h').read_text().replace('#include "hakios.raphael-queue.h"',(dev/'hakios.raphael-queue.h').read_text())
+-source=source.replace('#include "hakios.raphael-content.h"',(dev/'hakios.raphael-content.h').read_text())
++dev=root/'kernel/bsd/dev'
++source=(dev/'hakios.raphael-rear-session.h').read_text().replace('#include "hakios.raphael-front-queue.h"',(dev/'hakios.raphael-front-queue.h').read_text())
++source=source.replace('#include "hakios.raphael-session-content.h"',(dev/'hakios.raphael-session-content.h').read_text())
++source=source.replace('#include "hakios.raphael-rear-engine.h"','/* DMA engine is mocked below. */')
++assert 'rear_session_drain_locked' in source and '#include "hakios.raphael-' not in source
+ abi=(root/'userland/src/hakios.camera.h').read_text()
+ code=r'''
+ #include <stdint.h>
+@@ -59,6 +61,8 @@
+ typedef char *caddr_t;
+ static int kernel_map,raphael_preview_lock=1;
+ static bool raphael_session_enabled,raphael_session_pending;
++static unsigned raphael_selected_sensor=1;
++static unsigned simulated_drain_intervals;
+ static bool raphael_preview_fault,broken,ios_open;
+ static uint64_t raphael_preview_sequence,raphael_preview_cutoff_ms;
+ static uint32_t raphael_preview_lines=3016,raphael_preview_gain=2048,raphael_preview_frame=3064;
+@@ -96,7 +100,7 @@
+ static bool raphael_actuator_begin(struct raphael_actuator_state *s,struct raphael_i2c_bus *b){(void)b;s->active=raphael_actuator_mode==3;s->dac=180;return true;}
+ static bool raphael_actuator_end(struct raphael_actuator_state *s,struct raphael_i2c_bus *b){(void)s;(void)b;return true;}
+ static bool raphael_actuator_move(struct raphael_actuator_state *s,struct raphael_i2c_bus *b,unsigned target){(void)b;assert(!locks&&target>=180&&target<=579);s->dac=target;return true;}
+-struct raphael_frame_engine{struct {uintptr_t cb;} mmu;bool path_dirty,locked;};
++struct raphael_rear_engine{struct {uintptr_t cb;} mmu;bool path_dirty,locked,stopped,paths_clean,mmu_clean,bridge_clean;};
+ struct raphael_capture_clocks{bool dirty;};struct raphael_phy{bool dirty;};
+ enum{R586_HOLDON,R586_HOLDOFF};
+ static bool raphael_sensor_prepare(struct raphael_sensor *s,struct raphael_i2c_bus *b){(void)b;s->prepared=true;return fail!=1;}
+@@ -107,11 +111,11 @@
+ static bool raphael_sensor_stop(struct raphael_sensor *s,struct raphael_i2c_bus *b){(void)b;stop_calls++;if(fail==9)return false;s->stream_dirty=false;sensor_live=false;return true;}
+ static bool raphael_capture_clocks_begin(struct raphael_capture_clocks *c){c->dirty=true;return fail!=4;}
+ static bool raphael_phy_begin(struct raphael_phy *p){p->dirty=true;return fail!=5;}
+-static bool raphael_frame_engine_map(struct raphael_frame_engine *e,uintptr_t p,uint64_t z,uint32_t a,uint32_t bytes){
++static bool raphael_rear_engine_map(struct raphael_rear_engine *e,uintptr_t p,uint64_t z,uint32_t a,uint32_t bytes){
+  assert(p&&z>45000000&&z<50000000&&a==FRAME_ADDRESSES&&bytes==15024000);e->path_dirty=true;e->locked=true;e->mmu.cb=0x30000;return fail!=6;
+ }
+-static bool raphael_frame_engine_share(struct raphael_frame_engine *e){assert(e->locked);e->locked=false;return true;}
+-static bool raphael_frame_engine_end(struct raphael_frame_engine *e,bool stopped){
++static bool raphael_rear_engine_share(struct raphael_rear_engine *e){assert(e->locked);e->locked=false;return true;}
++static bool raphael_rear_engine_end(struct raphael_rear_engine *e,bool stopped){
+  end_calls++;assert(!sensor_live||!stopped);if(!stopped||fail==10)return false;e->path_dirty=false;e->locked=false;return true;
+ }
+ static bool raphael_phy_end(struct raphael_phy *p){phy_ends++;if(fail==11)return false;p->dirty=false;return true;}
+@@ -186,6 +190,7 @@
+ static int msleep(void *p,int *m,int pri,const char *s,const struct timespec *ts){
+  (void)p;(void)pri;(void)s;(void)ts;assert(*m==1&&locks==1);now+=100;
+  if(raphael_session_exit)raphael_session_active=false;
++ if(rear_stop_requested && simulated_drain_intervals && !--simulated_drain_intervals)raphael_session_active=false;
+  return EWOULDBLOCK;
+ }
+ static void reset(void){
+@@ -196,6 +201,7 @@
+  raphael_preview_fault=broken=sensor_live=false;ios_open=true;
+  raphael_session_exit=raphael_session_wanted=raphael_session_reading=raphael_session_copying=false;
+  raphael_session_streaming=false;raphael_session_active=true;
++ raphael_selected_sensor=1;rear_stop_requested=false;simulated_drain_intervals=0;
+  raphael_actuator_mode=0;
+  for(unsigned i=0;i<RAPHAEL_SLOTS;i++)raphael_session_slot_focus[i]=HAKIOS_CAMERA_NO_FOCUS;
+  raphael_session_last_read=0;raphael_preview_cutoff_ms=raphael_preview_sequence=0;
+@@ -240,10 +246,24 @@
+    assert(h.focus==HAKIOS_CAMERA_NO_FOCUS&&u.left==0&&reads==1);
+   }else assert(!reads);
+  }
++ /* Rear read while on the front sensor must fail before touching a slot. */
++ reset();raphael_selected_sensor=2;
++ struct uio wrong={.data=output,.left=sizeof(struct hakios_camera_frame)};
++ assert(raphael_session_read(&wrong)==EIO && !locks && wrong.left==sizeof(struct hakios_camera_frame));
++ /* A front switch waits for real completion. A timeout must retain ownership. */
++ reset();raphael_session_wanted=true;simulated_drain_intervals=3;
++ lck_mtx_lock(&raphael_preview_lock);assert(rear_session_drain_locked());
++ assert(now==300 && rear_stop_requested && !raphael_session_wanted && !raphael_session_active);
++ lck_mtx_unlock(&raphael_preview_lock);
++ reset();raphael_session_wanted=true;
++ lck_mtx_lock(&raphael_preview_lock);assert(!rear_session_drain_locked());
++ assert(now==5000 && rear_stop_requested && !raphael_session_wanted && raphael_session_active);
++ lck_mtx_unlock(&raphael_preview_lock);
++ assert(raphael_session_read(&wrong)==EIO && !locks);
+  reset();raphael_session_enabled=true;hakios_camera_stop();
+  assert(raphael_session_exit&&!raphael_session_active&&!locks);
+  free(output);free((void *)raphael_session_pool);
+- puts("Actual rear session: 60-frame SOF/DMA cycle, slow reader exclusion, controls, 14 start/stream/cleanup faults, cutoff, RAW read ABI/content checks and orderly drain PASS");
++ puts("Production rear session, sensor exclusion, switch drain/timeout: 60-frame SOF/DMA cycle, slow reader exclusion, controls, 14 start/stream/cleanup faults, cutoff, RAW read ABI/content checks and orderly drain PASS");
+ }
+ '''
+ with tempfile.TemporaryDirectory() as td:

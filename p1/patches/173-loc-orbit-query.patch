@@ -1,0 +1,14 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -3755,7 +3755,11 @@
+ /* Retain periodic LOC across a per-fix timeout. The QRTR thread
+  * alone may restart a stalled request and only after STOP is acknowledged. */
+ #define P1_LOC_PERIODIC_SESSION 1
++/* The standalone RAM client may request the read-only assistance
++ * capabilities. No orbit transfer or external network session here. */
++#define P1_LOC_QUERY_ORBITS 1
+ #include "p1-loc.inc"
++#undef P1_LOC_QUERY_ORBITS
+ #undef P1_LOC_PERIODIC_SESSION
+ 
+ /* ---- the link's thread -------------------------------------------------------------------------------- */

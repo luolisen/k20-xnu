@@ -1,0 +1,8 @@
+#!/bin/sh
+if [ "$1" = -c ]; then
+  case "$2" in
+    %s) shift 2; exec /usr/bin/stat -f %z "$@" ;;
+    %Y) shift 2; exec /usr/bin/stat -f %m "$@" ;;
+  esac
+fi
+exec /usr/bin/stat "$@"

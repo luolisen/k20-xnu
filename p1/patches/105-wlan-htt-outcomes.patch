@@ -1,0 +1,128 @@
+--- a/kernel/bsd/dev/hakios.net.c
++++ b/kernel/bsd/dev/hakios.net.c
+@@ -87,6 +87,44 @@
+ }
+ static uint32_t p1_counts[2][P1_PACKET_KINDS];
+ static uint32_t p1_air[LX_TX_EVENTS];
++/* One WCN3990. Callbacks do no printing, allocation, frame inspection
++ * or locking. Only temporary RAM association trials collect these. */
++static uint32_t p1_htt_status[5], p1_htt_depth, p1_htt_peak, p1_htt_limit, p1_htt_invalid;
++
++void
++lx_os_htt_outcome(unsigned status, unsigned count)
++{
++	if (!p1_join_slot) return;
++	__atomic_fetch_add(&p1_htt_status[status < 4 ? status : 4], count, __ATOMIC_RELAXED);
++}
++
++void
++lx_os_htt_depth(int pending, int capacity)
++{
++	if (!p1_join_slot) return;
++	if (pending < 0 || pending > capacity || capacity <= 0) {
++		__atomic_fetch_add(&p1_htt_invalid, 1u, __ATOMIC_RELAXED);
++		return;
++	}
++	/* Both writers are called under the single HTT tx_lock. */
++	__atomic_store_n(&p1_htt_limit, (uint32_t)capacity, __ATOMIC_RELAXED);
++	if ((uint32_t)pending > __atomic_load_n(&p1_htt_peak, __ATOMIC_RELAXED))
++		__atomic_store_n(&p1_htt_peak, (uint32_t)pending, __ATOMIC_RELAXED);
++	__atomic_store_n(&p1_htt_depth, (uint32_t)pending, __ATOMIC_RELAXED);
++}
++
++static void
++p1_htt_totals(void)
++{
++	if (!p1_join_slot) return;
++	uint32_t v[5];
++	for (unsigned i = 0; i < 5; ++i) v[i] = __atomic_load_n(&p1_htt_status[i], __ATOMIC_RELAXED);
++	/* Wire status numbers are from the pinned ath10k htt.h. */
++	hakios_tl("P1htt: ok=%u discard=%u noack=%u postpone=%u unknown=%u pending=%u peak=%u limit=%u invalid=%u\n",
++	    v[0], v[1], v[2], v[3], v[4], __atomic_load_n(&p1_htt_depth, __ATOMIC_RELAXED),
++	    __atomic_load_n(&p1_htt_peak, __ATOMIC_RELAXED), __atomic_load_n(&p1_htt_limit, __ATOMIC_RELAXED),
++	    __atomic_load_n(&p1_htt_invalid, __ATOMIC_RELAXED));
++}
+ enum p1_extra_kind { P1_UNICAST, P1_GROUP, P1_DNS4, P1_DNS6, P1_TCP4, P1_TCP6, P1_NS, P1_NA, P1_EXTRA };
+ static uint32_t p1_extra[2][P1_EXTRA];
+ 
+@@ -425,6 +463,7 @@
+ 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
+ 		if (p1_wifi_detail && !n->unit && n->link->wireless && tick % 512 == 0 && total != detailed) {
+ 			detailed = total;
++			p1_htt_totals();
+ 			p1_air_totals();
+ 			p1_totals(0);
+ 			p1_totals(1);
+--- a/kernel/bsd/sys/hakios.lx.h
++++ b/kernel/bsd/sys/hakios.lx.h
+@@ -72,6 +72,8 @@
+ enum lx_os_tx_event { LX_TX_SUBMITTED, LX_TX_ERROR, LX_TX_ACK, LX_TX_UNACK,
+     LX_TX_UNTRACKED, LX_TX_FREED, LX_TX_EVENTS };
+ void     lx_os_net_tx_event(enum lx_os_tx_event event);
++void     lx_os_htt_outcome(unsigned status, unsigned count);
++void     lx_os_htt_depth(int pending, int capacity);
+ 
+ /* ---- frames: the radio as what carries the machine's network interface ---- */
+ void	 lx_os_net_attach(const unsigned char *address);	/* there is a radio, and this is its address */
+--- a/wifi/lx/ath10k/patches/icnss-bootstrap.patch
++++ b/wifi/lx/ath10k/patches/icnss-bootstrap.patch
+@@ -159,3 +159,59 @@
+  	if (!dest_ring)
+  		return ERR_PTR(-ENOMEM);
+  
++--- a/ath10k/htt_rx.c
+++++ b/ath10k/htt_rx.c
++@@ -12,6 +12,9 @@
++ #include "core.h"
++ #include "htc.h"
++ #include "htt.h"
+++#ifdef __FreeBSD__
+++#include <lx_os.h>
+++#endif
++ #include "txrx.h"
++ #include "debug.h"
++ #include "trace.h"
++@@ -2980,6 +2983,11 @@
++ 		   resp->data_tx_completion.num_msdus);
++ 
++ 	msdu_count = resp->data_tx_completion.num_msdus;
+++#ifdef __FreeBSD__
+++	/* Firmware action before NO_ACK and DISCARD become one net status.
+++	 * No packet or descriptor contents cross the boundary. */
+++	lx_os_htt_outcome(status, msdu_count);
+++#endif
++ 	msdus = resp->data_tx_completion.msdus;
++ 	rssi_enabled = ath10k_is_rssi_enable(&ar->hw_params, resp);
++ 
++--- a/ath10k/htt_tx.c
+++++ b/ath10k/htt_tx.c
++@@ -9,6 +9,9 @@
++ #include <linux/export.h>
++ #include <linux/etherdevice.h>
++ #include "htt.h"
+++#ifdef __FreeBSD__
+++#include <lx_os.h>
+++#endif
++ #include "mac.h"
++ #include "hif.h"
++ #include "txrx.h"
++@@ -147,6 +150,9 @@
++ 	lockdep_assert_held(&htt->tx_lock);
++ 
++ 	htt->num_pending_tx--;
+++#ifdef __FreeBSD__
+++	lx_os_htt_depth(htt->num_pending_tx, htt->max_num_pending_tx);
+++#endif
++ 	if (htt->num_pending_tx == htt->max_num_pending_tx - 1)
++ 		ath10k_mac_tx_unlock(htt->ar, ATH10K_TX_PAUSE_Q_FULL);
++ 
++@@ -162,6 +168,9 @@
++ 		return -EBUSY;
++ 
++ 	htt->num_pending_tx++;
+++#ifdef __FreeBSD__
+++	lx_os_htt_depth(htt->num_pending_tx, htt->max_num_pending_tx);
+++#endif
++ 	if (htt->num_pending_tx == htt->max_num_pending_tx)
++ 		ath10k_mac_tx_lock(htt->ar, ATH10K_TX_PAUSE_Q_FULL);
++ 

@@ -1,0 +1,5 @@
+# Run through Apple's dyld and iOS userland before handing PID 1 to launchd.
+/redwood/bin/hello_dyn K20-P1
+/bin/df
+/usr/bin/vm_stat
+exec /sbin/launchd.ios

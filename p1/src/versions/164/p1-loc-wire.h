@@ -1,0 +1,109 @@
+/* QMI LOC v02, wire definitions checked by gnss_inputs.py. No floats in XNU.
+ * DMS, NAS and WDS are outside this client. */
+#ifndef P1_LOC_WIRE_H
+#define P1_LOC_WIRE_H
+#include "p1-loc-extra.h"
+enum { P1_LOC_SERVICE=16, P1_LOC_REG=0x21, P1_LOC_START=0x22, P1_LOC_STOP=0x23,
+       P1_LOC_POS=0x24, P1_LOC_SV=0x25, P1_LOC_ENGINE=0x2b, P1_LOC_SESSION=1 };
+struct p1_loc_event {
+    uint32_t status,tech,accuracy,engine,visible,tracking,signal,used;
+    uint64_t utc,lat,lon;
+    uint16_t message,tx,result,error;
+    uint8_t kind,session;
+    bool coords,valid,has_status,has_session,gsv,listed;
+};
+static inline uint16_t p1_loc_u16(const uint8_t *p) {
+    return (uint16_t)(p[0]|(uint16_t)p[1]<<8);
+}
+static inline uint32_t p1_loc_u32(const uint8_t *p) {
+    return p1_loc_u16(p)|(uint32_t)p1_loc_u16(p+2)<<16;
+}
+static inline uint64_t p1_loc_u64(const uint8_t *p) {
+    return p1_loc_u32(p)|(uint64_t)p1_loc_u32(p+4)<<32;
+}
+static inline size_t p1_loc_request(uint8_t *out,size_t room,uint16_t tx,uint16_t msg,bool off) {
+    /* Register position + SV + engine, no raw NMEA, no network requests.
+     * Periodic standalone client with a one-second reporting interval.
+     * No change to the persistent or global operation mode. */
+    static const uint8_t reg[]={1,8,0,0x83,0,0,0,0,0,0,0};
+    static const uint8_t start[]={1,1,0,P1_LOC_SESSION,0x10,4,0,1,0,0,0,
+                                  0x12,4,0,1,0,0,0,0x13,4,0,0xe8,3,0,0};
+    const uint8_t *bytes=msg==P1_LOC_REG?reg:start;
+    size_t n=msg==P1_LOC_REG?sizeof(reg):msg==P1_LOC_START?sizeof(start):msg==P1_LOC_STOP?4:0;
+    if (!tx || !n || room<7+n || (off && msg!=P1_LOC_REG)) return 0;
+    out[0]=0;out[1]=(uint8_t)tx;out[2]=(uint8_t)(tx>>8);out[3]=(uint8_t)msg;
+    out[4]=0;out[5]=(uint8_t)n;out[6]=0;
+    for (size_t i=0;i<n;i++) out[7+i]=bytes[i];
+    if (off) out[10]=0;
+    return 7+n;
+}
+static inline bool p1_loc_parse(const uint8_t *m,size_t n,struct p1_loc_event *out) {
+    if (n<7 || n-7!=p1_loc_u16(m+5) || (m[0]!=2 && m[0]!=4)) return false;
+    struct p1_loc_event e={0};
+    e.kind=m[0];e.message=p1_loc_u16(m+3);e.tx=p1_loc_u16(m+1);
+    uint32_t seen[8]={0};
+    for (size_t at=7;at<n;) {
+        if (n-at<3) return false;
+        unsigned t=m[at],len=p1_loc_u16(m+at+1);at+=3;
+        uint32_t mask=1u<<(t&31);
+        if (len>n-at || (seen[t>>5]&mask)) return false;
+        seen[t>>5]|=mask;
+        const uint8_t *p=m+at;at+=len;
+        if (e.kind==2) {
+            if (t==2) {
+                if (len!=4) return false;
+                e.result=p1_loc_u16(p);e.error=p1_loc_u16(p+2);
+            }
+        } else if ((e.message==P1_LOC_MODE || e.message==P1_LOC_TIME) && t==1) {
+            if (len!=4) return false;
+            e.status=p1_loc_u32(p);e.has_status=true;
+        } else if (e.message==P1_LOC_NMEA && t==1) {
+            if (!p1_nmea_view(p,len,&e.visible,&e.gsv)) return false;
+        } else if (e.message==P1_LOC_ENGINE && t==1) {
+            if (len!=4) return false;
+            e.engine=p1_loc_u32(p);
+        } else if (e.message==P1_LOC_SV && t==0x10) {
+            if (len<1 || len!=1u+28u*p[0]) return false;
+            e.visible=p[0];e.listed=true;
+            for (unsigned i=0;i<e.visible;i++) {
+                const uint8_t *sv=p+1+28*i;
+                uint32_t flags=p1_loc_u32(sv),cn=p1_loc_u32(sv+24);
+                if ((flags&8) && p1_loc_u32(sv+11)==2) e.tracking++;
+                if ((flags&128) && cn && cn<0x7f800000u) e.signal++;
+            }
+        } else if (e.message==P1_LOC_POS) {
+            switch(t) {
+                case 1: if (len!=4) return false; e.has_status=true;e.status=p1_loc_u32(p);break;
+                case 2: if (len!=1) return false; e.has_session=true;e.session=p[0];break;
+                case 0x10: if (len!=8) return false; e.lat=p1_loc_u64(p);break;
+                case 0x11: if (len!=8) return false; e.lon=p1_loc_u64(p);break;
+                case 0x12: if (len!=4) return false; e.accuracy=p1_loc_u32(p);break;
+                case 0x23: if (len!=4) return false; e.tech=p1_loc_u32(p);break;
+                case 0x25: if (len!=8) return false; e.utc=p1_loc_u64(p);break;
+                case 0x2c: if (len<1 || len!=1u+2u*p[0]) return false; e.used=p[0];break;
+                default: break;
+            }
+        }
+    }
+    if (e.kind==2) {
+        if (!(seen[0]&4) || !e.tx) return false;
+    } else if (e.message==P1_LOC_POS) {
+        if (!e.has_status || !e.has_session || e.session!=P1_LOC_SESSION) return false;
+        e.coords=(seen[0]&0x30000)==0x30000 &&
+            (e.lat&0x7fffffffffffffffull)<=0x4056800000000000ull &&
+            (e.lon&0x7fffffffffffffffull)<=0x4066800000000000ull;
+        e.valid=!e.status && e.coords && e.accuracy>=0x00800000u && e.accuracy<0x7f800000u &&
+            e.utc && (e.tech&1) && !(e.tech&0x30) && e.used>0;
+    } else if (e.message==P1_LOC_ENGINE) {
+        if (e.engine!=1 && e.engine!=2) return false;
+    } else if (e.message==P1_LOC_SV) {
+        /* Empty sky can omit the optional list. Distinguish missing from zero. */
+        if (!(seen[0]&0x10000) && !(seen[0]&2)) return false;
+    } else if (e.message==P1_LOC_MODE || e.message==P1_LOC_TIME) {
+        if (!e.has_status) return false;
+    } else if (e.message==P1_LOC_NMEA) {
+        if (!(seen[0]&2)) return false;
+    } else return false;
+    *out=e;return true;
+}
+#endif

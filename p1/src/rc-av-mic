@@ -1,0 +1,3 @@
+/redwood/bin/hello_dyn K20-P1-audio
+/redwood/bin/radio-state &
+/redwood/bin/av-mic &

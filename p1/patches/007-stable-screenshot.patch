@@ -1,0 +1,69 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -257,6 +257,8 @@
+ /* ------------------------------------------------------------------------ */
+ /* RAM log staging for upload over USB or the QEMU console. */
+ static char out_buf[2 * 1024 * 1024];
++/* The front rotates many times during a USB download. Never stream live scanout. */
++static uint8_t p1_snapshot[4320u * 2340u] __attribute__((aligned(4096)));
+ /* the storage's reads for the kernel land here (block_poll); also where the log is read back */
+ #define BLOCK_BUFFER_SIZE  (4u << 20)
+ static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
+@@ -3825,21 +3827,44 @@
+ 				fb_reply("FAIL", "no display");
+ 				return;
+ 			}
+-			uint64_t base = SCREEN.base;
+-			if (busy && running_live != NULL && running_live->magic3 == 0x334556494c554e58ULL &&
+-			    running_live->framebuffer != 0) {
+-				uint64_t at = running_live->framebuffer + running_slide;
+-				flush_dcache(at, at + 8);
+-				uint64_t front = *(const volatile uint64_t *)(uintptr_t)at;
+-				/* Only the raphael display reservation is used for page flipping. */
+-				uint64_t bytes = (uint64_t)SCREEN.stride * SCREEN.height;
+-				if (PLAT == &platform_raphael && bytes <= 0x02400000 && front >= 0x9c000000 &&
+-				    front <= 0x9e400000 - bytes) {
+-					base = front;
++			uint64_t len = (uint64_t)SCREEN.stride * SCREEN.height;
++			if (PLAT != &platform_raphael || SCREEN.base != 0x9c000000 ||
++			    SCREEN.width != 1080 || SCREEN.stride != 4320 || SCREEN.height != 2340 ||
++			    len != sizeof(p1_snapshot)) {
++				fb_reply("FAIL", "unrecognized scanout");
++				return;
++			}
++			uint64_t at = 0;
++			if (busy && running_live && running_live->magic3 == 0x334556494c554e58ULL &&
++			    running_live->framebuffer)
++				at = running_live->framebuffer + running_slide;
++			int stable = 0;
++			for (unsigned attempt = 0; attempt < 4 && !stable; attempt++) {
++				uint64_t front = 0;
++				if (at) {
++					flush_dcache(at, at + 8);
++					front = *(const volatile uint64_t *)(uintptr_t)at;
+ 				}
++				/* Validate against the three addresses used by raphael_display_present. */
++				if (front && front != SCREEN.base && front != SCREEN.base + 0xa00000 &&
++				    front != SCREEN.base + 2 * 0xa00000) break;
++				uint64_t t0 = READ_SYSREG(CNTVCT_EL0);
++				memcpy(p1_snapshot, (const void *)(uintptr_t)(front ? front : SCREEN.base), len);
++				__asm__ volatile("dsb sy" ::: "memory");
++				if (!at) { stable = 1; break; }
++				flush_dcache(at, at + 8);
++				/* Keep the copy below two 60 Hz periods to exclude a full three-page turn. */
++				stable = front == *(const volatile uint64_t *)(uintptr_t)at &&
++				    READ_SYSREG(CNTVCT_EL0) - t0 < READ_SYSREG(CNTFRQ_EL0) / 32;
+ 			}
+-			staged_data = (const char *)(uintptr_t)base;
+-			staged_len = (uint64_t)SCREEN.stride * SCREEN.height;
++			if (!stable) {
++				staged_data = NULL;
++				staged_len = 0;
++				fb_reply("FAIL", "scanout changed during snapshot");
++				return;
++			}
++			staged_data = (const char *)p1_snapshot;
++			staged_len = len;
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "oem recording")) {
+ 			/* stage what the kernel's display driver recorded (boot-arg rec_secs) */

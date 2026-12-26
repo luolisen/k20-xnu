@@ -1,0 +1,12 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -3766,7 +3766,9 @@
+ /* Only an explicitly requested low-power RAM trial can load verified orbit data. */
+ #define P1_LOC_XTRA_RAM 1
+ #define P1_LOC_PRIVATE_READER 1
++#define P1_LOC_START_FIELDS 1
+ #include "p1-loc.inc"
++#undef P1_LOC_START_FIELDS
+ #undef P1_LOC_PRIVATE_READER
+ #undef P1_LOC_XTRA_RAM
+ #undef P1_LOC_VENDOR_ORIGINS

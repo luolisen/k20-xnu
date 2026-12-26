@@ -1,0 +1,65 @@
+--- a/kernel/osfmk/arm64/user_exception_trace.c
++++ b/kernel/osfmk/arm64/user_exception_trace.c
+@@ -27,6 +27,11 @@
+ void user_exception_trace(exception_type_t exception, mach_exception_data_t code, mach_msg_type_number_t count, thread_t thread);
+ 
+ static TUNABLE(uint32_t, user_exception_trace_enabled, "systrace", 0);
++/* Dedicated RAM camera diagnostics. Preserve the original exception delivery,
++ * and avoid the generic register/text dump for unrelated userspace. */
++static TUNABLE(uint32_t, p1_camera_trace, "p1_camdiag", 0);
++static TUNABLE(uint32_t, p1_camera_ram, "ufs_write", 1);
++static TUNABLE(uint32_t, p1_camera_session, "cam_front_session", 0);
+ 
+ static bool
+ plausible_user_address(uint64_t address)
+@@ -45,7 +50,8 @@
+ 	task_t task;
+ 	struct proc *proc;
+ 
+-	if (!user_exception_trace_enabled || thread != current_thread()) {
++	bool camera_only = p1_camera_trace == 1 && p1_camera_ram == 0 && p1_camera_session == 1;
++	if ((!user_exception_trace_enabled && !camera_only) || thread != current_thread()) {
+ 		return;
+ 	}
+ 	if (exception != EXC_BAD_ACCESS && exception != EXC_BAD_INSTRUCTION && exception != EXC_ARITHMETIC &&
+@@ -56,13 +62,39 @@
+ 	state = get_user_regs(thread);
+ 	if (task == kernel_task || state == NULL || !is_saved_state64(state)) {
+ 		return;
++	}
++	proc = get_bsdtask_info(task);
++	if (camera_only) {
++		const char *name = proc ? proc_name_address(proc) : NULL;
++		if (!name || (strcmp(name, "mediaserverd") && strcmp(name, "Camera") &&
++		    strcmp(name, "assetsd") && strcmp(name, "MobileSlideShow"))) {
++			return;
++		}
+ 	}
+ 	region = vm_shared_region_get(task);
+ 	if (region != NULL) {
+ 		slide = region->sr_slide;
+ 		vm_shared_region_deallocate(region);
+ 	}
+-	proc = get_bsdtask_info(task);
++	if (camera_only) {
++		printf("P1mediaTrap: task=%s pid=%d exception=%d pc=%llx lr=%llx slide=%x\n",
++		    proc_name_address(proc), proc_pid(proc), exception,
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_lr(state), slide);
++		fp = (uint64_t)get_saved_state_fp(state);
++		for (unsigned depth = 0; depth < 24 && plausible_user_address(fp) && !(fp & 7); depth++) {
++			if (copyin((user_addr_t)fp, frame, sizeof(frame)) || !plausible_user_address(frame[1])) {
++				break;
++			}
++			printf("P1mediaFrame: pid=%d depth=%u return=%llx\n",
++			    proc_pid(proc), depth, (unsigned long long)frame[1]);
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++		return;
++	}
+ 
+ 	printf("usertrap: %s[%d] exception %d code 0x%llx 0x%llx: pc 0x%llx lr 0x%llx sp 0x%llx, shared cache slide 0x%x\n",
+ 	    proc ? proc_name_address(proc) : "?", proc ? proc_pid(proc) : -1, exception,

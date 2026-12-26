@@ -1,0 +1,14 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -3896,6 +3896,11 @@
+ 	int busy = running_live != NULL;
+     if (p1_restart_command(cmd,busy)) return;
+ #ifdef P1_UEFI_STORE
++#ifdef P1_PACKAGE_TOKEN
++    if (str_eq(cmd,"getvar:p1-package")) {
++        fb_reply("OKAY",P1_PACKAGE_TOKEN);return;
++    }
++#endif
+     /* Embedded boot is the only execution path. Never accept a replacement
+      * payload, raw read or immediate reset while HFSX is mounted. */
+     if (!str_eq(cmd,"getvar:product") && !str_eq(cmd,"getvar:version") && !str_eq(cmd,"getvar:result") &&

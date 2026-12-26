@@ -1,0 +1,174 @@
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -108,6 +108,8 @@
+ 	struct cfg80211_bss bss;		/* what the driver may ask of the access point's beacon */
+ 	struct cfg80211_bss_ies bss_elements;
+ 	volatile int answer;
++	int expected_answer;
++	unsigned ignored_auth, ignored_assoc;
+ 	uint16_t answer_status, aid;
+ 	unsigned answer_length;
+ 	uint8_t answer_elements[ELEMENTS_MOST];	/* of the association response */
+@@ -1026,6 +1028,39 @@
+ 	}
+ }
+ 
++/* The two exchanges have distinct response types. A retried auth reply
++ * may arrive after the association request. Only the first response for
++ * an armed exchange owns its status, AID and IEs. Disconnect takes priority.
++ * Like mac80211 mlme.c, check both the transmitting AP and the BSSID. */
++static void
++station_answer(struct lx_radio *radio, const uint8_t *f, unsigned length)
++{
++	if (length < 30 || (f[0] != 0xb0 && f[0] != 0x10)) return;
++	const bool auth = f[0] == 0xb0;
++	const int kind = auth ? ANSWER_AUTHENTICATED : ANSWER_ASSOCIATED;
++	lx_os_lock();
++	if (radio->expected_answer != kind || radio->answer != ANSWER_NONE ||
++	    memcmp(f + 10, radio->target.address, ETH_ALEN) || memcmp(f + 16, radio->target.address, ETH_ALEN) ||
++	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) ||
++	    (auth && (f[24] || f[25] || f[26] != 2 || f[27]))) {
++		if (auth) ++radio->ignored_auth;
++		else ++radio->ignored_assoc;
++		lx_os_unlock();
++		return;
++	}
++	unsigned offset = auth ? 28 : 26;
++	radio->answer_status = (uint16_t)(f[offset] | f[offset + 1] << 8);
++	radio->answer = radio->answer_status ? ANSWER_REFUSED : kind;
++	if (radio->answer == ANSWER_ASSOCIATED) {
++		radio->aid = (uint16_t)((f[28] | f[29] << 8) & 0x3fff);
++		radio->answer_length = length - 30 < ELEMENTS_MOST ? length - 30 : ELEMENTS_MOST;
++		memcpy(radio->answer_elements, f + 30, radio->answer_length);
++	}
++	radio->expected_answer = ANSWER_NONE;
++	lx_os_wakeup(&radio->answer);
++	lx_os_unlock();
++}
++
+ /* A management frame from the access point of the network being joined. */
+ static void
+ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, const struct sk_buff *skb)
+@@ -1050,16 +1085,11 @@
+ 			memcpy(radio->auth_frame, f + 26, length - 26); radio->auth_length = length - 26;
+ 			lx_os_wakeup(&radio->auth_length); lx_os_unlock(); return;
+ 		}
+-		status = f[28] | f[29] << 8;
+-		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
+-	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
+-		status = f[26] | f[27] << 8;
+-		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;
+-		lx_os_lock();
+-		radio->aid = (uint16_t)((f[28] | f[29] << 8) & 0x3fff);
+-		radio->answer_length = length - 30 < ELEMENTS_MOST ? length - 30 : ELEMENTS_MOST;
+-		memcpy(radio->answer_elements, f + 30, radio->answer_length);
+-		lx_os_unlock();
++		station_answer(radio, f, length);
++		return;
++	} else if (f[0] == 0x10 && length >= 30) {
++		station_answer(radio, f, length);
++		return;
+ 	} else if (radio->sae && f[0] == 0xd0 && length >= 28 && f[24] == 8 && f[25] == 0 && radio->pairwise_key) {
+ 		struct sk_buff *reply; uint8_t *body;
+ 		if ((reply = frame_new(radio, 28, &body)) != NULL) {
+@@ -1449,6 +1479,20 @@
+ 
+ /* ---- the station: joining a network -------------------------------------------------------------------- */
+ 
++static bool
++answer_start(struct lx_radio *radio, int kind)
++{
++	lx_os_lock();
++	bool ok = radio->answer != ANSWER_GONE && !radio_restarting(radio);
++	if (ok) {
++		radio->answer = ANSWER_NONE;
++		radio->answer_status = 0;
++		radio->expected_answer = kind;
++	}
++	lx_os_unlock();
++	return ok;
++}
++
+ /* Wait for the access point's answer to a management frame: one of the ANSWER_s, or ANSWER_NONE when the time is up. */
+ static int
+ answer_wait(struct lx_radio *radio, unsigned ms)
+@@ -1461,6 +1505,7 @@
+ 		lx_os_sleep(&radio->answer, 20 * 1000000ull);
+ 	}
+ 	answer = radio->answer;
++	radio->expected_answer = ANSWER_NONE;
+ 	lx_os_unlock();
+ 	return (answer);
+ }
+@@ -2162,6 +2207,16 @@
+ 		goto out;
+ 	}
+ 
++	lx_os_lock();
++	if (radio_restarting(radio) || generation != radio->restart_generation) {
++		lx_os_unlock();
++		error = ECONNRESET;
++		goto out;
++	}
++	radio->expected_answer = radio->answer = ANSWER_NONE;
++	radio->answer_status = radio->aid = 0;
++	radio->answer_length = radio->ignored_auth = radio->ignored_assoc = 0;
++	lx_os_unlock();
+ 	/* the access point as a station of the driver's: the firmware learns of it, and the radio goes to its channel */
+ 	radio->sta = (struct ieee80211_sta *)roundup2((uintptr_t)radio->sta_memory, 64);
+ 	memcpy(radio->sta->addr, target->address, ETH_ALEN);
+@@ -2194,12 +2249,16 @@
+ 	} else
+ #endif
+ 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
+-		radio->answer = ANSWER_NONE;
+ 		if ((skb = frame_new(radio, 30, &frame)) == NULL) {
+ 			break;
+ 		}
+ 		frame = management(radio, frame, 0xb0);
+ 		memcpy(frame, "\x00\x00\x01\x00\x00\x00", 6);	/* algorithm 0, step 1, status 0 */
++		if (!answer_start(radio, ANSWER_AUTHENTICATED)) {
++			dev_kfree_skb_any(skb);
++			answer = ANSWER_GONE;
++			break;
++		}
+ 		frame_send(radio, skb);
+ 		answer = answer_wait(radio, 500);
+ 		if (radio->p1_trace) {
+@@ -2221,7 +2280,6 @@
+ 	/* association: what we can do, and that we want its protection */
+ 	answer = ANSWER_NONE;
+ 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
+-		radio->answer = ANSWER_NONE;
+ 		if ((skb = frame_new(radio, 28 + 300, &frame)) == NULL) {
+ 			break;
+ 		}
+@@ -2233,8 +2291,19 @@
+ 		frame[3] = 0;
+ 		length = request_elements(radio, frame + 4, group_cipher);
+ 		skb_trim(skb, 28 + length);
++		if (!answer_start(radio, ANSWER_ASSOCIATED)) {
++			dev_kfree_skb_any(skb);
++			answer = ANSWER_GONE;
++			break;
++		}
+ 		frame_send(radio, skb);
+ 		answer = answer_wait(radio, 500);
++	}
++	if (radio->p1_trace) {
++		lx_os_lock();
++		unsigned auth_ignored = radio->ignored_auth, assoc_ignored = radio->ignored_assoc;
++		lx_os_unlock();
++		lx_tell("P1resp: ignored_auth=%u ignored_assoc=%u answer=%d\n", auth_ignored, assoc_ignored, answer);
+ 	}
+ 	lx_tell("lx: ASSOCIATION: %s (status %u); we are its station number %u; its answer has %u bytes of elements\n", answer ==
+ 	    ANSWER_ASSOCIATED ? "THE ACCESS POINT ACCEPTS" : answer == ANSWER_NONE ? "NO ANSWER from the access point to three "
+@@ -2307,7 +2376,7 @@
+ 	radio->joined_at = lx_os_nanoseconds();
+ 	radio->signal = target->signal;
+ 	lx_os_lock();
+-	if (radio_restarting(radio) || generation != radio->restart_generation) {
++	if (radio_restarting(radio) || generation != radio->restart_generation || radio->answer == ANSWER_GONE) {
+ 		lx_os_unlock();
+ 		error = ECONNRESET;
+ 		goto out;

@@ -1,0 +1,121 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1489,7 +1489,8 @@
+ 	bool            turned;
+ 	unsigned        worse;          /* steps in a row less sharp than the sharpest */
+ 	uint32_t        start, best, fine_to;
+-	float           best_sharpness;
++	float           best_sharpness, best_level;
++	bool            rechecked;       /* bound the in-flight scene-change recovery to one pass */
+ 	float           sharpness, level;       /* in focus: the middle's, to watch */
+ 	float           last_sharpness, last_level;
+ 	unsigned        unlike, steady, steps;
+@@ -1577,6 +1578,33 @@
+ 	af->paired_moves = af->missed_pairs = af->queue_rejects = 0;
+ 	af->measured = 0;
+ 	af->sum_sharpness = af->sum_level = 0;
++}
++
++/* Re-score the coarse winner as one of the fine points. Carrying its
++ * old score into this pass can beat every current exposure after the
++ * subject moves. Anchor the grid on that DAC, including at a limit. */
++static void
++af_fine_begin(int device, struct af *af, unsigned radius)
++{
++	af->state = AF_FINE_SEARCH;
++	uint32_t span = radius * AF_FINE;
++	af->fine_to = af->best + span > af->maximum ? af->maximum : af->best + span;
++	uint32_t low = af->best > af->minimum + span ? af->best - span : af->minimum;
++	if (af->bounded_driver_ramp) {
++		low += (af->best - low) % AF_FINE;
++		af->best_sharpness = -1;
++		af->best_level = 0;
++	}
++	af_go(device, af, low);
++}
++
++static bool
++af_landing_valid(const struct af *af, float sharpness, float level)
++{
++	if (!af->bounded_driver_ramp) return true;
++	return af->best_sharpness > 0 && af->best_level > 0 &&
++	    sharpness >= af->best_sharpness * 0.65f && sharpness <= af->best_sharpness * 1.80f &&
++	    level >= af->best_level * 0.65f && level <= af->best_level * 1.55f;
+ }
+ 
+ static void
+@@ -1735,6 +1763,7 @@
+ 		}
+ 		af->now = false;
+ 		af->scan_start = f->time;
++		af->rechecked = false;
+ 		if (af->sweep) {
+ 			af->sweep = false;
+ 			af->state = AF_SWEEP;
+@@ -1778,9 +1807,7 @@
+ 			af_go(device, af, (uint32_t)next);
+ 			return;
+ 		}
+-		af->state = AF_FINE_SEARCH;
+-		af->fine_to = af->best + 2 * AF_FINE > af->maximum ? af->maximum : af->best + 2 * AF_FINE;
+-		af_go(device, af, af->best > 2 * AF_FINE + af->minimum ? af->best - 2 * AF_FINE : af->minimum);
++		af_fine_begin(device, af, 2);
+ 		return;
+ 	}
+ 	case AF_SWEEP:
+@@ -1796,14 +1823,13 @@
+ 			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
+ 			return;
+ 		}
+-		af->state = AF_FINE_SEARCH;
+-		af->fine_to = af->best + 2 * AF_FINE > af->maximum ? af->maximum : af->best + 2 * AF_FINE;
+-		af_go(device, af, af->best > 2 * AF_FINE + af->minimum ? af->best - 2 * AF_FINE : af->minimum);
++		af_fine_begin(device, af, 2);
+ 		return;
+ 	case AF_FINE_SEARCH:
+ 		if (sharpness > af->best_sharpness) {
+ 			af->best = af->at;
+ 			af->best_sharpness = sharpness;
++			af->best_level = level;
+ 		}
+ 		if (af->at + AF_FINE <= af->fine_to) {
+ 			af_go(device, af, af->at + AF_FINE);
+@@ -1812,14 +1838,27 @@
+ 		af->state = AF_SETTLE;
+ 		af_go(device, af, af->best);
+ 		return;
+-	case AF_SETTLE:
++	case AF_SETTLE: {
++		bool supported = af_landing_valid(af, sharpness, level);
++		if (!supported && !locked && !af->rechecked && af->best_sharpness > 0) {
++			/* One bounded local bracket. An explicit new window supersedes it.
++			 * Never sweep the whole travel repeatedly while the user pans. */
++			say("P1af: recheck seq=%llu dac=%u score=%.6f prior=%.6f level=%.3f prior_level=%.3f",
++			    (unsigned long long)f->sequence, af->at, sharpness, af->best_sharpness, level, af->best_level);
++			af->rechecked = true;
++			af->best = af->at;
++			af_fine_begin(device, af, 1);
++			return;
++		}
+ 		af->state = AF_WATCH;
+-		af->sharpness = sharpness;
++		af->sharpness = supported ? sharpness : 0;
+ 		af->level = level;
+ 		af->unlike = 0;
+ 		af->unlike_since = af->steady_since = 0;
+ 		if (position_feedback) {
+-			if (sharpness > 0) {
++			say("P1af: landing seq=%llu supported=%u retry=%u level=%.3f prior_level=%.3f",
++			    (unsigned long long)f->sequence, supported, af->rechecked, level, af->best_level);
++			if (supported && sharpness > 0) {
+ 				raphael_saved_focus = af->at;
+ 				raphael_saved_sharpness = sharpness; raphael_saved_level = level;
+ 			}
+@@ -1834,6 +1873,7 @@
+ #endif
+ 		say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+ 		return;
++	}
+ 	}
+ }
+ 

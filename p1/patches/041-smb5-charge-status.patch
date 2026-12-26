@@ -1,0 +1,66 @@
+--- a/kernel/bsd/dev/hakios.battery.c
++++ b/kernel/bsd/dev/hakios.battery.c
+@@ -87,6 +87,35 @@
+ 		if (before == after && !(after & 1)) return true;
+ 	}
+ 	return false;
++}
++
++#include "hakios.raphael-charge-diag.h"
++
++/* Only consume the SMB5 observer. Source: MiCode raphael-p-oss 663db50e
++ * smb5-reg.h and smblib_get_prop_batt_status. The fuel gauge still owns SOC.
++ * A cable or a non-full percentage alone does not establish charge current. */
++static int
++p1_charge_status(bool cable, bool valid, uint8_t path, uint8_t phase, uint8_t limits, int soc)
++{
++    if (!cable) return 2;
++    if (!valid || !(path & 1) || !(path & 0x18) || (limits & 0x0c)) return 3;
++    switch (phase & 7) {
++    case 1: case 2: case 3: case 4: return 1;
++    case 5: return (limits & 0x30) ? 3 : 4;
++    case 0: return soc == 100 && !(limits & 0x30) ? 4 : 3;
++    default: return 3;
++    }
++}
++static void
++p1_sample_charge(struct hakios_battery_state *state)
++{
++    uint8_t phase=0,again=0,path=0,limits=0;
++    bool valid=rc_ready && rc_read(0,0x06,&phase) && rc_read(1,0x0b,&path) &&
++        rc_read(0,0x0d,&limits) && rc_read(0,0x06,&again) && ((phase^again)&7)==0;
++    state->status=p1_charge_status(state->external,valid,path,phase,limits,battery_soc_percent);
++    battery_charging=state->status==1;
++    rc_tell("p1charge: valid=%d cable=%d path=%u phase=%u limits=%u status=%d soc=%d T=%d\n",
++        valid,state->external,path,phase&7,limits&0x3c,state->status,battery_soc_percent,battery_temperature_c);
+ }
+ 
+ static void
+@@ -120,6 +149,7 @@
+ 	state.present = battery_present;
+ 	state.external = battery_charger_present;
+ 	state.status = battery_charging ? 1 : !battery_charger_present ? 2 : battery_soc_percent == 100 ? 4 : 3;
++	if (hakios_is_raphael()) p1_sample_charge(&state);
+ 	HakiosBatteryReport(&state, sizeof(state));
+ }
+ 
+@@ -169,7 +199,6 @@
+ 	HakiosBatteryReport(b, sizeof(*b));
+ }
+ 
+-#include "hakios.raphael-charge-diag.h"
+ #include "hakios.raphael-charge-control.h"
+ #include "hakios.raphael-cp-probe.h"
+ 
+--- a/kernel/bsd/dev/hakios.raphael-charge-diag.h
++++ b/kernel/bsd/dev/hakios.raphael-charge-diag.h
+@@ -91,7 +91,8 @@
+ 		uint8_t type=0xff,subtype=0xff;
+ 		bool ok=rc_read(b,4,&type) && rc_read(b,5,&subtype);
+ 		rc_tell("charge-diag: read-only PPID=%#x APID=%u type=%#x subtype=%#x ok=%u\n",rc_blocks[b].ppid,selected,type,subtype,ok);
+-		if (!ok) rc_blocks[b].observer=0;
++		/* Reject an unexpected peripheral before treating offsets as SMB5. */
++		if (!ok || type!=2 || subtype!=(0x80+(rc_blocks[b].ppid-0x210))) rc_blocks[b].observer=0;
+ 	}
+ 
+     /* TYPEC at SID2/0x1500: observer READ commands only, never its write channel. */

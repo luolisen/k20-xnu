@@ -1,0 +1,20 @@
+--- a/kernel/bsd/dev/hakios.ipa.c
++++ b/kernel/bsd/dev/hakios.ipa.c
+@@ -516,9 +516,14 @@
+ 		uint32_t slot=0;
+ 		dma_sync((vm_offset_t)e,sizeof(*e));
+ 		memcpy(&local,e,sizeof(local));
+-		if (!p1_expected_completion(ch,&local,&slot)) {
+-			hakios_tl("p1ring: rejected ch=%u id=%u code=%u type=%u bytes=%u\n",
+-			    ch->id,local.chid,local.code,local.type,local.len);
++		bool accepted=p1_expected_completion(ch,&local,&slot);
++		if (!accepted || ch->command) {
++			uint32_t index=0;
++			bool match=p1_matches_slot(ch,&local,&index);
++			hakios_tl("p1ring: %s ch=%u id=%u code=%u type=%u bytes=%u ptr_match=%u seq=%u\n",
++			    accepted?"accepted":"rejected",ch->id,local.chid,local.code,local.type,local.len,match,ch->done);
++		}
++		if (!accepted) {
+ 			ch->errors++;
+ 			break;
+ 		}

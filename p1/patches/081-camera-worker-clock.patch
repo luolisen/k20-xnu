@@ -1,0 +1,103 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -48,6 +48,18 @@
+ #include <unistd.h>
+ #include "camera_isp.h"
+ #include "camera_prefetch.h"
++#ifdef P1_CAMERA_CPU
++#include <time.h>
++#include <pthread/qos.h>
++/* Serial worker CPU only. Parallel ISP jobs execute on different threads. */
++static uint64_t
++camera_worker_ns(void)
++{
++    struct timespec t;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
++    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
++}
++#endif
+ 
+ void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+ 
+@@ -430,6 +442,9 @@
+ struct callback_phase {
+     uint64_t loop, read, taken, measured, controlled, metadata, locking, locked;
+     uint64_t capture_start, capture_end;
++#ifdef P1_CAMERA_CPU
++    uint64_t cpu0, cpu1, cpu2;
++#endif
+ };
+ #endif
+ 
+@@ -1206,6 +1221,13 @@
+         phase_us(p->locking,p->locked), phase_us(p->locked,pool), phase_us(pool,got),
+         phase_us(got,began), phase_us(began,prepared), phase_us(prepared,rendered),
+         phase_us(rendered,callback), phase_us(callback,end));
++#ifdef P1_CAMERA_CPU
++    bool valid = p->cpu0 && p->cpu0 <= p->cpu1 && p->cpu1 <= p->cpu2;
++    say("P1cpu: n=%llu seq=%llu us=%.0f stats_ns=%llu controls_ns=%llu valid=%u qos=%u",
++        (unsigned long long)out->rate_frames+1, (unsigned long long)seq, phase_us(0,end),
++        (unsigned long long)(valid ? p->cpu1-p->cpu0 : 0),
++        (unsigned long long)(valid ? p->cpu2-p->cpu1 : 0), valid, (unsigned)qos_class_self());
++#endif
+ }
+ #endif
+ 
+@@ -1782,6 +1804,19 @@
+ 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+ 
+ 	pthread_setname_np("hakios-camera");
++#ifdef P1_CAMERA_CPU
++    if (complete_frame && !front) {
++        unsigned before = (unsigned)qos_class_self();
++        int result = 0;
++        unsigned requested = 0;
++#ifdef P1_CAMERA_QOS
++        requested = (unsigned)P1_CAMERA_QOS;
++        result = pthread_set_qos_class_self_np(P1_CAMERA_QOS, 0);
++#endif
++        say("P1cpu: worker previous=%u requested=%u result=%d current=%u",
++            before, requested, result, (unsigned)qos_class_self());
++    }
++#endif
+ 	if (device < 0) {
+ 		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
+ 		return NULL;
+@@ -1913,9 +1948,15 @@
+ 			isp.max_frame_lines = f->frame_lines_max;
+ 		}
+ 
++#ifdef P1_CAMERA_CPU
++        uint64_t cpu0 = camera_worker_ns();
++#endif
+ 		isp_measure(&isp, f, raw, &st);
+ 		isp_awb(&isp, &st);
+ 		uint64_t measured = mach_absolute_time();
++#ifdef P1_CAMERA_CPU
++        uint64_t cpu1 = camera_worker_ns();
++#endif
+ 		if (f->sensor != tuned_for) {
+ 			tuned_for = f->sensor;
+ 			load_tuning(&isp, f->sensor);
+@@ -1969,6 +2010,9 @@
+ 		if (rear_warm_starting && af.state == AF_WATCH && af.sharpness > 0)
+ 			rear_warm_starting = false;
+ 		uint64_t controlled = mach_absolute_time();
++#ifdef P1_CAMERA_CPU
++        uint64_t cpu2 = camera_worker_ns();
++#endif
+ 		s->frames++;
+ 		if (s->frames <= 3) {
+ 			pthread_mutex_lock(&s->lock);
+@@ -2036,7 +2080,10 @@
+ #ifdef P1_CAMERA_LATENCY
+             if (i==0) out->phase=(struct callback_phase){
+                 loop_begin,read_begin,read_end,measured,controlled,metadata_done,lock_begin,lock_acquired,
+-                capture_begin,prefetched ? capture_end : read_end
++                capture_begin,prefetched ? capture_end : read_end,
++#ifdef P1_CAMERA_CPU
++                cpu0,cpu1,cpu2
++#endif
+             };
+ #endif
+ 			deliver(s, out, &isp, f, raw, metadata);

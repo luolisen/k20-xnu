@@ -1,0 +1,177 @@
+--- a/wifi/lx/patches/include-net-mac80211.h.patch
++++ b/wifi/lx/patches/include-net-mac80211.h.patch
+@@ -9,3 +9,14 @@
+  	struct cfg80211_bss			*bss;
+  	const uint8_t				*bssid;
+  	uint8_t					addr[ETH_ALEN];
++--- a/sys/compat/linuxkpi/common/include/net/mac80211.h
+++++ b/sys/compat/linuxkpi/common/include/net/mac80211.h
++@@ -341,7 +341,7 @@
++ 	uint32_t				sync_device_ts;
++ 	uint64_t				sync_tsf;
++ 	uint16_t				beacon_int;
++-	int16_t					txpower;
+++	int					txpower;	/* Linux uses INT_MIN for not configured. */
++ 	uint32_t				basic_rates;
++ 	int					mcast_rate[NUM_NL80211_BANDS];
++ 	enum ieee80211_ap_reg_power 		power_type;
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -77,6 +77,10 @@
+ 	struct wiphy *wiphy;
+ 	struct ieee80211_hw hw;
+ 	const struct ieee80211_ops *ops;
++	/* P1 counters live with this hw, including late completions. */
++	bool p1_trace;
++	unsigned p1_auth_tx, p1_auth_ack, p1_auth_unack, p1_auth_freed;
++	unsigned p1_auth_rx, p1_auth_match, p1_target_beacons;
+ 	bool registered;
+ 	bool kept;				/* the channels' flags and powers as the driver set them have been put by */
+ 	int applying;				/* a regulatory domain is being applied to the channels right now */
+@@ -204,6 +208,7 @@
+ 	radio->memory = memory;
+ 	radio->wiphy = wiphy;
+ 	radio->ops = ops;
++	radio->p1_trace = lx_os_option("p1_join") == 1;
+ 	radio->hw.wiphy = wiphy;
+ 	radio->hw.priv = (uint8_t *)radio + ours;
+ 	radio->work = alloc_ordered_workqueue("wifi-80211", 0);
+@@ -537,15 +542,32 @@
+ {
+ }
+ 
++/* Open authentication uses a native 802.11 frame. Only read its subtype
++ * and TX flags. Do not inspect payloads or retain addresses. The status
++ * side can run while the station is leaving, so it never uses vif/sta. */
++static void
++p1_auth_status(struct lx_radio *radio, const struct sk_buff *skb, bool dropped, unsigned flags)
++{
++	if (!radio->p1_trace || (flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ||
++	    skb->len < 24 || skb->data[0] != 0xb0) return;
++	unsigned *counter = dropped ? &radio->p1_auth_freed :
++	    (flags & IEEE80211_TX_STAT_ACK) && !(flags & IEEE80211_TX_CTL_NO_ACK) ?
++	    &radio->p1_auth_ack : &radio->p1_auth_unack;
++	__atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED);
++}
++
+ /* ath10k txrx.c reports NOACK and DISCARD without TX_STAT_ACK. Never
+  * interpret either one as proof the peer received a frame. No frame bytes
+  * are consulted. Standard management frames are not Ethernet submissions. */
+ static void
+-p1_tx_status(struct sk_buff *skb, bool dropped)
++p1_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb, bool dropped)
+ {
+ 	if (skb == NULL) return;
+ 	unsigned flags = IEEE80211_SKB_CB(skb)->flags;
+-	if (!(flags & IEEE80211_TX_CTL_HW_80211_ENCAP)) return;
++	if (!(flags & IEEE80211_TX_CTL_HW_80211_ENCAP)) {
++		if (hw) p1_auth_status(radio_of(hw), skb, dropped, flags);
++		return;
++	}
+ 	lx_os_net_tx_event(dropped ? LX_TX_FREED :
+ 	    flags & IEEE80211_TX_CTL_NO_ACK ? LX_TX_UNTRACKED :
+ 	    flags & IEEE80211_TX_STAT_ACK ? LX_TX_ACK : LX_TX_UNACK);
+@@ -554,7 +576,7 @@
+ void
+ linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
+ {
+-	p1_tx_status(skb, false);
++	p1_tx_status(hw, skb, false);
+ 	dev_kfree_skb_any(skb);
+ }
+ 
+@@ -562,7 +584,7 @@
+ linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)
+ {
+ 	if (status->skb != NULL) {
+-		p1_tx_status(status->skb, false);
++		p1_tx_status(hw, status->skb, false);
+ 		dev_kfree_skb_any(status->skb);
+ 	}
+ }
+@@ -570,7 +592,7 @@
+ void
+ linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)
+ {
+-	p1_tx_status(skb, true);
++	p1_tx_status(hw, skb, true);
+ 	dev_kfree_skb_any(skb);
+ }
+ 
+@@ -692,6 +714,8 @@
+ 	}
+ 	if (radio->sta != NULL && memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
+ 		radio->signal = (int8_t)signal;
++		if (radio->p1_trace && frame[0] == 0x80)
++			__atomic_fetch_add(&radio->p1_target_beacons, 1u, __ATOMIC_RELAXED);
+ 	}
+ 	if (signal > network->signal) {
+ 		network->signal = (int8_t)signal;
+@@ -808,6 +832,8 @@
+ 		IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+ 	}
+ 
++	if (radio->p1_trace && skb->len >= 24 && skb->data[0] == 0xb0)
++		__atomic_fetch_add(&radio->p1_auth_tx, 1u, __ATOMIC_RELAXED);
+ 	radio->ops->tx(&radio->hw, &control, skb);
+ }
+ 
+@@ -932,12 +958,16 @@
+ 	int answer = ANSWER_NONE;
+ 	unsigned status = 0;
+ 
++	if (radio->p1_trace && length >= 24 && f[0] == 0xb0)
++		__atomic_fetch_add(&radio->p1_auth_rx, 1u, __ATOMIC_RELAXED);
+ 	if (radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
+ 	    (memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0 && !(radio->sae && (f[4] & 1)))) {
+ 		return;
+ 	}
+ 	if (radio->sae && ieee80211_is_robust_mgmt_frame(skb) &&
+ 	    lx_wpa_mgmt(&radio->wpa, f, length, !!(IEEE80211_SKB_RXCB(skb)->flag & RX_FLAG_DECRYPTED))) return;
++	if (radio->p1_trace && f[0] == 0xb0 && length >= 30)
++		__atomic_fetch_add(&radio->p1_auth_match, 1u, __ATOMIC_RELAXED);
+ 	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
+ 		if (radio->sae) {
+ 			if (f[24] != 3 || f[25] || length - 26 > sizeof(radio->auth_frame)) return;
+@@ -1077,6 +1107,15 @@
+ 	memcpy(vif->addr, hw->wiphy->perm_addr, ETH_ALEN);
+ 	memcpy(vif->bss_conf.addr, hw->wiphy->perm_addr, ETH_ALEN);
+ 	vif->bss_conf.vif = vif;
++#ifdef CONFIG_ATH10K_SNOC
++	/* mac80211 link.c sets INT_MIN before add_interface(). A zeroed
++	 * value is an explicit 0 dBm pdev limit on BOTH bands. This RAM
++	 * comparison makes no power request of its own. VDEV_START, BDF,
++	 * regulatory channel settings and firmware protection stay intact. */
++	_Static_assert(sizeof(vif->bss_conf.txpower) == sizeof(int), "mac80211 power ABI");
++	if (radio->p1_trace && lx_os_option("wifi_tx_auto") == 1)
++		vif->bss_conf.txpower = INT_MIN;
++#endif
+ 	vif->bss_conf.bssid = no_network;	/* (the driver compares every beacon's sender with it) */
+ 	vif->link_conf[0] = &vif->bss_conf;
+ 	/* the firmware is to take Ethernet frames and to give them, if the driver offers that (its frame mode) */
+@@ -2065,6 +2104,11 @@
+ 		goto out;
+ 	}
+ 	radio->reached = IEEE80211_STA_NONE;
++	if (radio->p1_trace)
++		lx_tell("P1txconf: unset=%u limit=%d channel=%d reg=%d kept=%u\n",
++		    (unsigned)(vif->bss_conf.txpower == INT_MIN),
++		    vif->bss_conf.txpower == INT_MIN ? 0 : vif->bss_conf.txpower,
++		    channel->max_power, channel->max_reg_power, (unsigned)radio->kept);
+ 
+ 	/* authentication, of the kind that asks nothing ("open system": the passphrase is proved in the handshake) */
+ #ifdef LX_HAVE_SAE
+@@ -2083,6 +2127,13 @@
+ 		memcpy(frame, "\x00\x00\x01\x00\x00\x00", 6);	/* algorithm 0, step 1, status 0 */
+ 		frame_send(radio, skb);
+ 		answer = answer_wait(radio, 500);
++		if (radio->p1_trace) {
++#define P1_MG(k) __atomic_load_n(&radio->p1_ ## k, __ATOMIC_RELAXED)
++			lx_tell("P1mg: try=%u tx=%u ack=%u unconfirmed=%u freed=%u rx=%u match=%u beacon=%u answer=%d\n",
++			    attempt + 1, P1_MG(auth_tx), P1_MG(auth_ack), P1_MG(auth_unack),
++			    P1_MG(auth_freed), P1_MG(auth_rx), P1_MG(auth_match), P1_MG(target_beacons), answer);
++#undef P1_MG
++		}
+ 	}
+ 	lx_tell("lx: AUTHENTICATION: %s (status %u)\n", answer == ANSWER_AUTHENTICATED ? "the access point accepts" : answer ==
+ 	    ANSWER_NONE ? "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES", radio->answer_status);

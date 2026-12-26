@@ -1,0 +1,157 @@
+--- a/kernel/bsd/dev/hakios.net.c
++++ b/kernel/bsd/dev/hakios.net.c
+@@ -34,6 +34,8 @@
+ #include <sys/hakios.lx.h>
+ #include <sys/hakios.input.h>
+ #include "p1-packet.h"
++#include "p1-join.h"
++#include <sys/hakios.sta.h>
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
+ 
+@@ -56,6 +58,32 @@
+ static struct net_if net_ifs[HAKIOS_NET_UNITS];
+ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+ static uint32_t p1_wifi_detail;
++extern uint8_t *p1_ram_wlan_box(void);
++static uint8_t *p1_join_slot;
++
++/* Run only on the original en0 worker. Never override an associated
++ * interface or retain a standing profile for a later power cycle. */
++static void
++p1_join_poll(bool up)
++{
++	uint8_t *box = p1_join_slot;
++	if (!box || __atomic_load_n(box, __ATOMIC_ACQUIRE) != P1_JOIN_POSTED) return;
++	struct hakios_sta_join what = { 0 };
++	unsigned name = box[1], pass = box[2];
++	bool valid = p1_join_ok(name, pass);
++	if (valid) {
++		what.ssid_length = (uint8_t)name;
++		what.passphrase_length = (uint8_t)pass;
++		what.security = HAKIOS_STA_WPA2_PSK;
++		memcpy(what.ssid, box + 3, name);
++		memcpy(what.passphrase, box + 3 + name, pass);
++	}
++	p1_join_clear(box + 1, P1_JOIN_BYTES - 1);
++	int rc = !valid ? EINVAL : up ? EISCONN : hakios_sta_ask_join(&what);
++	p1_join_clear(&what, sizeof(what));
++	__atomic_store_n(box, P1_JOIN_READY, __ATOMIC_RELEASE);
++	hakios_tl("P1join: requested rc=%d\n", rc);
++}
+ static uint32_t p1_counts[2][P1_PACKET_KINDS];
+ static uint32_t p1_air[LX_TX_EVENTS];
+ enum p1_extra_kind { P1_UNICAST, P1_GROUP, P1_DNS4, P1_DNS6, P1_TCP4, P1_TCP6, P1_NS, P1_NA, P1_EXTRA };
+@@ -387,6 +415,7 @@
+ 
+ 	for (unsigned tick = 1;; tick++) {
+ 		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
++		if (!n->unit && n->link->wireless && tick % 64 == 0) p1_join_poll(n->up);
+ 		/* On the existing en0 worker, never in a receive callback. */
+ 		if (tick % 256 == 0 && !n->unit && n->link->wireless && n->up && hakios_is_raphael()) {
+ 			hakios_apple80211_signal(n->count.sent, n->count.received);
+@@ -505,6 +534,16 @@
+ hakios_net_init(void)
+ {
+ 	if (hakios_is_raphael()) PE_parse_boot_argn("wifi_loud", &p1_wifi_detail, sizeof(p1_wifi_detail));
++	uint32_t enable = 0, writes = 1, bus = 0;
++	char volume[64] = { 0 };
++	if (p1_wifi_detail && hakios_is_raphael() &&
++	    PE_parse_boot_argn("p1_join", &enable, sizeof(enable)) && enable == 1 &&
++	    PE_parse_boot_argn("ufs_write", &writes, sizeof(writes)) && writes == 0 &&
++	    !PE_parse_boot_argn("p1_bus", &bus, sizeof(bus)) &&
++	    !PE_parse_boot_argn("var_hfs", volume, sizeof(volume) - 1)) {
++		p1_join_slot = p1_ram_wlan_box();
++		__atomic_store_n(p1_join_slot, P1_JOIN_READY, __ATOMIC_RELEASE);
++	}
+ 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
+ 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
+ 	hakios_virtio_net_init();
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -224,6 +224,8 @@
+ 	const struct cl_shared *computer_link;
+ 	uint64_t magic5;
+ 	const uint64_t *presented;       /* high 32 bits: generation, low 32 bits: physical front */
++	uint64_t magic6;
++	uint8_t wlan[128] __attribute__((aligned(128)));
+ };
+ 
+ /*
+@@ -256,7 +258,15 @@
+ 	.magic3 = 0x334556494c554e58ULL, .framebuffer = &loader_framebuffer,
+ 	.magic4 = CL_LIVE_MAGIC, .computer_link = &computer_link_shared,
+ 	.magic5 = 0x354556494c554e58ULL, .presented = &loader_presented,
++	.magic6 = 0x364556494c554e58ULL,
+ };
++_Static_assert(__builtin_offsetof(struct loader_live, wlan) == 256, "loader WLAN ABI");
++uint8_t *p1_ram_wlan_box(void);
++uint8_t *
++p1_ram_wlan_box(void)
++{
++	return loader_live.wlan;
++}
+ 
+ /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
+ static inline uint64_t
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -802,6 +802,10 @@
+ 	uint64_t magic3, framebuffer;   /* current scanout PA, through a kernel virtual pointer */
+ 	uint64_t magic4, computer_link;
+ 	uint64_t magic5, presented;
++#ifndef P1_UEFI_STORE
++	uint64_t magic6;
++	uint8_t wlan[128] __attribute__((aligned(128)));
++#endif
+ };
+ 
+ /*
+@@ -3950,11 +3954,47 @@
+ 
+ #include "p1-preview.inc"
+ 
++#ifndef P1_UEFI_STORE
++#include "p1-join.h"
++_Static_assert(__builtin_offsetof(struct kernel_live, wlan) == 256, "kernel WLAN ABI");
++static int
++p1_join_command(char *cmd)
++{
++	int query = str_eq(cmd, "getvar:p1join");
++	if (!query && !starts_with(cmd, "oem p1join ")) return 0;
++	uint8_t *box = NULL;
++	if (PLAT == &platform_raphael && running_live && !running_live->stop &&
++	    running_live->magic5 == 0x354556494c554e58ULL &&
++	    running_live->magic6 == 0x364556494c554e58ULL && !block_write_requested) {
++		box = ((struct kernel_live *)(uintptr_t)running_live)->wlan;
++		cl_loader_flush((uint64_t)box, (uint64_t)box + P1_JOIN_BYTES);
++	}
++	int ready = box && __atomic_load_n(box, __ATOMIC_ACQUIRE) == P1_JOIN_READY;
++	if (query) {
++		fb_reply("OKAY", ready ? "ready" : "disabled");
++		return 1;
++	}
++	int ok = ready && p1_join_pack(box, cmd + sizeof("oem p1join ") - 1);
++	p1_join_clear(cmd, 128);
++	p1_join_clear(usb_rx_buf, 511);
++	if (ok) {
++		cl_loader_clean((uint64_t)box, (uint64_t)box + P1_JOIN_BYTES);
++		__atomic_store_n(box, P1_JOIN_POSTED, __ATOMIC_RELEASE);
++		cl_loader_clean((uint64_t)box, (uint64_t)box + 64);
++	}
++	fb_reply(ok ? "OKAY" : "FAIL", ok ? "queued" : "association unavailable");
++	return 1;
++}
++#endif
++
+ static void
+ fb_command(char *cmd)
+ {
+ 	int busy = running_live != NULL;
+     if (p1_restart_command(cmd,busy)) return;
++#ifndef P1_UEFI_STORE
++    if (p1_join_command(cmd)) return;
++#endif
+ #ifdef P1_UEFI_STORE
+ #ifdef P1_PACKAGE_TOKEN
+     if (str_eq(cmd,"getvar:p1-package")) {

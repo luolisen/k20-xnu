@@ -1,0 +1,17 @@
+{
+  "gpatch": {
+    "cellar": ":any_skip_relocation",
+    "url": "https://ghcr.io/v2/homebrew/core/gpatch/blobs/sha256:2b1381f45a7565f59b5e14294855454764e6e5464b784f2cffa3467a1b449834",
+    "sha256": "2b1381f45a7565f59b5e14294855454764e6e5464b784f2cffa3467a1b449834"
+  },
+  "gnu-tar": {
+    "cellar": ":any_skip_relocation",
+    "url": "https://ghcr.io/v2/homebrew/core/gnu-tar/blobs/sha256:98f372e8005b4f963a3c507f02ee212a9b20f9d9e4d8309c598ce331aab2e359",
+    "sha256": "98f372e8005b4f963a3c507f02ee212a9b20f9d9e4d8309c598ce331aab2e359"
+  },
+  "bison": {
+    "cellar": ":any_skip_relocation",
+    "url": "https://ghcr.io/v2/homebrew/core/bison/blobs/sha256:d440fd1def53a20d74d10e806083b88a632abad5465e17383206a2da9f6daaf5",
+    "sha256": "d440fd1def53a20d74d10e806083b88a632abad5465e17383206a2da9f6daaf5"
+  }
+}

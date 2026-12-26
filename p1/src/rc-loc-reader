@@ -1,0 +1,4 @@
+/redwood/bin/hello_dyn K20-P1-GNSS-passive
+/redwood/bin/radio-state &
+/redwood/bin/p1-light &
+/redwood/bin/p1-gnss &

@@ -1,0 +1,38 @@
+--- a/tools/check-camera-af-range.py
++++ b/tools/check-camera-af-range.py
+@@ -11,6 +11,7 @@
+ begin = camera.index('enum { AF_WATCH,')
+ end = camera.index('/* the sensor\'s colour tuning', begin)
+ af = camera[begin:end]
++timing = camera[camera.index('static double\ncamera_interval_ms('):camera.index('/* ---- CoreMedia') ]
+ abi = (root/'userland/src/hakios.camera.h').read_text()
+ prefix = r'''
+ #include <stdbool.h>
+@@ -21,7 +22,10 @@
+ #include <assert.h>
+ #include <math.h>
+ #include <sys/types.h>
+-''' + abi + r'''
++/* A deterministic 1 ns clock drives the unmodified interval code. */
++typedef struct { uint32_t numer,denom; } mach_timebase_info_data_t;
++static int mach_timebase_info(mach_timebase_info_data_t *t){t->numer=t->denom=1;return 0;}
++''' + timing + abi + r'''
+ static unsigned position,minimum,maximum,moves,peak;
+ static int say(const char *s,...){(void)s;return 0;}
+ static ssize_t my_write(int fd,const void *p,size_t size){
+@@ -43,10 +47,13 @@
+  for(unsigned kind=0;kind<2;kind++)for(unsigned k=0;k<3;k++){
+   struct af af={.now=true,.sweep=true};
+   minimum=kind?16:180;maximum=kind?768:579;position=minimum;peak=peaks[k];moves=0;
+-  struct hakios_camera_frame f={.gain=256,.gain_unity=256};
++  struct hakios_camera_frame f={.sensor=kind?0:1,.gain=256,.gain_unity=256};
+   if(!kind){f.reserved[0]=HAKIOS_CAMERA_FOCUS_RANGE_MAGIC;f.reserved[1]=180;f.reserved[2]=579;}
+   float window[4]={0,0,1,1};
+-  for(unsigned frame=0;frame<1000;frame++){f.focus=position;af_frame(1,&af,&f,NULL,window,false);}
++  for(unsigned frame=0;frame<1000;frame++){
++   f.time+=66666667; f.focus=position;
++   af_frame(1,&af,&f,NULL,window,false);
++  }
+   assert(moves>0&&abs((int)position-(int)peak)<=24&&af.state==AF_WATCH);
+  }
+  struct af af={0};minimum=16;maximum=768;position=300;peak=360;moves=0;

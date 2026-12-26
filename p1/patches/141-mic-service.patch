@@ -1,0 +1,111 @@
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -2415,11 +2415,37 @@
+     __asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
++extern bool hakios_raphael_input_requested(uint32_t);
++extern void hakios_raphael_input_feed(uint32_t,const int16_t *,unsigned);
+ #include "p1-pcm.inc"
+ #include "p1-slim.inc"
+ 
+ extern bool hakios_raphael_codec_supply(unsigned, uint32_t [6]);
+ extern bool hakios_raphael_tavil_window(unsigned *);
++
++/* The input worker holds mic_lock. Shutdown first signals it to drain, then
++ * joins that lock before allowing the DSP to go away. The long live capture
++ * never holds dsp_lock, apr_lock, the ring mutex or the NGD MMIO lock. */
++bool hakios_raphael_input_session(uint32_t);
++bool
++hakios_raphael_input_session(uint32_t session)
++{
++    if (!hakios_is_raphael() || p1_slim_mode!=10 || !session || p1_pcm.allocated ||
++        p1_pcm.port || p1_pcm.stream || p1_pcm.mapped || p1_pcm.device || p1_pcm.expired ||
++        p1_pcm.active || p1_pcm.rollback || p1_pcm_serial>0x3fffffe0u) return false;
++    if (!hakios_raphael_input_requested(session)) return true;
++    p1_pcm=(struct p1_pcm_path){0};
++    p1_pcm_session=session;
++    p1_input_path_safe=true;
++    memset(&p1_wcd_irq,0,sizeof(p1_wcd_irq));
++    tell("P1input: begin session=%u\n",session);
++    p1_slim_probe();
++    tell("P1input: finish session=%u safe=%u periods=%u frames=%u fault=%u release=%u irq=%u bad=%u\n",
++        session,(unsigned)p1_input_path_safe,p1_pcm.consumed,p1_pcm.frames,p1_pcm.fault,p1_pcm.rollback,
++        p1_wcd_irq.reconfigs,p1_wcd_irq.last_bad);
++    p1_pcm_session=0;
++    return p1_input_path_safe;
++}
+ extern bool hakios_raphael_camera_rpmh_read(const char *, unsigned, uint32_t *);
+ static void
+ p1_codec_supply_observe(void)
+@@ -3244,8 +3270,9 @@
+ hakios_adsp_stop(void)
+ {
+ 	battmgr_stop();
++	if (p1_slim_mode==10) hakios_mic_dsp_down();
+ 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
+-	hakios_mic_dsp_down();                 /* and what the microphones' path has asked for */
++	if (p1_slim_mode!=10) hakios_mic_dsp_down();
+ 	lck_mtx_lock(&dsp_lock);
+ 	if (dsp_started) {
+ 		unsigned services = 0;
+@@ -3328,7 +3355,7 @@
+ 			tell("P1share: window=%u polls=%u\n",(unsigned)idle,polls);
+ 		}
+ 		if (p1_slim_mode >= 6 && hakios_is_raphael()) p1_codec_supply_observe();
+-		p1_slim_probe();
++		if (p1_slim_mode!=10) p1_slim_probe();
+ 		if (p1_slim_mode == 9 && hakios_is_raphael()) {
+ 			tell("P1ngdirq: bits=%u reconfig=%u change=%u pending=%u bad=%u first=%u\n",
+ 			    p1_wcd_irq.observed,p1_wcd_irq.reconfigs,p1_wcd_irq.changes,p1_wcd_irq.between,
+@@ -3364,7 +3391,7 @@
+ 	if (hakios_is_raphael()) {
+ 		aoss.size=0x1000;
+ 		uint32_t level = 0;
+-		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 9)
++		if (!last_step && on == 1 && PE_parse_boot_argn("p1_slim", &level, sizeof(level)) && level >= 1 && level <= 10)
+ 			p1_slim_mode = level;
+ 	}
+ 	if (last_step == 0) {
+--- a/kernel/bsd/dev/hakios.mic.c
++++ b/kernel/bsd/dev/hakios.mic.c
+@@ -66,6 +66,8 @@
+ #include <miscfs/devfs/devfs.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/conf.h>
++#include <sys/proc.h>
++#include <sys/fcntl.h>
+ #include <sys/hakios.audio.h>
+ #include <sys/hakios.input.h>
+ #include <sys/systm.h>
+@@ -1811,12 +1813,21 @@
+ 	thread_terminate(current_thread());
+ }
+ 
++#include "p1-mic-device.inc"
++
+ void
+ hakios_mic_dsp_up(void)
+ {
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
++	if (hakios_is_raphael()) {
++        uint32_t mode=0,write=1;
++        if (PE_parse_boot_argn("p1_slim",&mode,sizeof(mode)) && mode==10 &&
++            PE_parse_boot_argn("ufs_write",&write,sizeof(write)) && !write &&
++            !PE_parse_boot_argn("mic",&level,sizeof(level))) p1_mic_start();
++        return;
++    }
++    if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
+ 	level = level > 4 ? 4 : level;
+@@ -1838,6 +1849,7 @@
+ void
+ hakios_mic_dsp_down(void)
+ {
++    if (hakios_is_raphael()) {p1_mic_stop();return;}
+ 	stopping = true;
+ 	if (running) {
+ 		lck_mtx_lock(&mic_lock);

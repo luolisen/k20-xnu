@@ -1,0 +1,215 @@
+--- a/kernel/bsd/conf/files
++++ b/kernel/bsd/conf/files
+@@ -135,6 +135,7 @@
+ bsd/dev/hakios.mic.c		standard
+ bsd/dev/hakios.wifi.c		standard
+ bsd/dev/hakios.adsp.c		standard
++bsd/dev/p1-sensor-edge.c	standard
+ bsd/dev/hakios.mpss.c		standard
+ bsd/dev/hakios.image.c		standard
+ bsd/dev/hakios.virtio_blk.c	standard
+--- a/kernel/bsd/dev/hakios.adsp.c
++++ b/kernel/bsd/dev/hakios.adsp.c
+@@ -97,6 +97,7 @@
+ #include <vm/vm_kern.h>
+ #include <sys/hakios.audio.h>
+ #include <sys/hakios.input.h>
++#include "p1-dsp-pair.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+@@ -113,7 +114,15 @@
+ extern lck_mtx_t hakios_smem_alloc_lock;
+ extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the other DSP's driver */
+ 
++#ifdef P1_SENSOR_INSTANCE
++static LCK_GRP_DECLARE(adsp_lock_group, "raphael-slpi");
++static bool p1_paired,p1_pair_ready;
++static uint32_t p1_audio_match,p1_audio_context;
++#define p1_sensor_edge true
++#else
+ static LCK_GRP_DECLARE(adsp_lock_group, "hakios-adsp");
++#define p1_sensor_edge false
++#endif
+ 
+ #define STEPS                   11
+ #define HAKIOS_SOC_BASE        0x00400000ul    /* where the loader says the phone's peripherals begin */
+@@ -130,7 +139,12 @@
+  */
+ extern void loader_log_putc(char c);
+ 
+-static LCK_MTX_DECLARE(say_lock, &adsp_lock_group);
++#ifdef P1_SENSOR_INSTANCE
++extern lck_mtx_t p1_dsp_log_lock;
++#else
++LCK_MTX_DECLARE(p1_dsp_log_lock, &adsp_lock_group);
++#endif
++#define say_lock p1_dsp_log_lock
+ static bool quiet;
+ 
+ static void
+@@ -326,11 +340,15 @@
+  * our item its own and never said "up" --, and qcom,smem-id of qcom,lpass@3700000).
+  */
+ #include "p1-slpi-layout.h"
+-static bool p1_sensor_edge,p1_rpc_enabled,p1_files_enabled,p1_motion_enabled,p1_fusion_enabled,p1_compass_enabled;
++static bool p1_rpc_enabled,p1_files_enabled,p1_motion_enabled,p1_fusion_enabled,p1_compass_enabled;
+ static volatile bool p1_slpi_cancel;
+ static vm_offset_t p1_slpi_apcs;
++#ifdef P1_SENSOR_INSTANCE
+ static uint32_t p1_slpi_lookup(uint32_t,uint32_t *);
++#endif
++#ifdef P1_SENSOR_INSTANCE
+ static bool p1_slpi_shutdown(void);
++#endif
+ #define ITEM_SMP2P_OURS         (p1_sensor_edge ? P1_SLPI_OUT : 429u)
+ #define ITEM_SMP2P_THEIRS       (p1_sensor_edge ? P1_SLPI_IN : 443u)
+ #define ITEM_CRASH_REASON       (p1_sensor_edge ? P1_SLPI_CRASH : 423u)
+@@ -444,7 +462,9 @@
+ static uint32_t
+ smem_item(uint32_t item, uint32_t *size)
+ {
+-	if (p1_sensor_edge) return p1_slpi_lookup(item,size);
++	#ifdef P1_SENSOR_INSTANCE
++	return p1_slpi_lookup(item,size);
++#endif
+ 	static struct smem_item found[256];
+ 	static const uint16_t hosts[2][2] = { { SMEM_US, SMEM_ADSP }, { SMEM_GLOBAL, SMEM_GLOBAL } };
+ 
+@@ -1058,6 +1078,7 @@
+ static bool from_root;                  /* the image is in memory of ours (root_file()), to be given back once written */
+ 
+ /* For the sound (hakios.sound.c): a file of /fw on the root, read whole into memory of ours, and given back. */
++#ifndef P1_SENSOR_INSTANCE
+ const uint8_t *
+ hakios_adsp_fw_file(const char *name, uint64_t *size)
+ {
+@@ -1072,6 +1093,7 @@
+ 	kfree_data(ours, size);
+ }
+ 
++#endif
+ /* A file of fw/ in the small image (ADSP=1 userland/build.sh puts fw-audio/ there), else of /fw on the root (above). */
+ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+ static const uint8_t *
+@@ -2457,6 +2479,7 @@
+ /* The input worker holds mic_lock. Shutdown first signals it to drain, then
+  * joins that lock before allowing the DSP to go away. The long live capture
+  * never holds dsp_lock, apr_lock, the ring mutex or the NGD MMIO lock. */
++#ifndef P1_SENSOR_INSTANCE
+ bool hakios_raphael_input_session(uint32_t);
+ bool
+ hakios_raphael_input_session(uint32_t session)
+@@ -2483,6 +2506,7 @@
+     p1_pcm_session=0;
+     return p1_input_path_safe;
+ }
++#endif
+ extern bool hakios_raphael_camera_rpmh_read(const char *, unsigned, uint32_t *);
+ static void
+ p1_codec_supply_observe(void)
+@@ -2716,6 +2740,7 @@
+  * sent and, if waited for, answered; the answer is in apr_answer and, if asked for, in *answer.
+  * The port is the service's own numbering of what the command is for (ASM: session << 8 | stream).
+  */
++#ifndef P1_SENSOR_INSTANCE
+ bool
+ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+     uint32_t ms, struct hakios_apr_answer *answer)
+@@ -2794,6 +2819,7 @@
+ 	apr_events_second = handler;
+ }
+ 
++#endif
+ /* A command to one of the DSP's services, and its answer waited for: true, and the answer in apr_answer, if it came. */
+ static bool
+ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, uint32_t ms)
+@@ -3312,17 +3338,16 @@
+ 	lck_mtx_unlock(&dsp_lock);
+ }
+ 
++#ifdef P1_SENSOR_INSTANCE
++#include "p1-slpi-survey.inc"
++#else
++static bool p1_only_sensor;
+ /* When the run ends in order: a DSP that runs is shut down, for the next kernel to start again. */
+ void
+ hakios_adsp_stop(void)
+ {
+-	p1_slpi_cancel=true;
+-	if (p1_sensor_edge) {
+-		lck_mtx_lock(&dsp_lock);
+-		if (dsp_started) (void)p1_slpi_shutdown();
+-		lck_mtx_unlock(&dsp_lock);
+-		return;
+-	}
++	p1_sensor_stop_edge(false);
++	if (p1_only_sensor) return;
+ 	battmgr_stop();
+ 	if (p1_slim_mode==10) hakios_mic_dsp_down();
+ 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
+@@ -3350,12 +3375,8 @@
+ void
+ hakios_adsp_quiesce(void)
+ {
+-	if (p1_sensor_edge) {
+-		p1_slpi_cancel=true;
+-		leaving=true;
+-		if (dsp_started) (void)p1_slpi_shutdown();
+-		return;
+-	}
++	p1_sensor_stop_edge(true);
++	if (p1_only_sensor) return;
+ 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
+ 	if (!dsp_started) {
+ 		return;
+@@ -3433,8 +3454,6 @@
+ 	thread_terminate(current_thread());
+ }
+ 
+-#include "p1-slpi-survey.inc"
+-
+ /* Called while the system starts (bsd/dev/hakios.input.c), after the Wi-Fi's start has been set going. */
+ void
+ hakios_adsp_init(void)
+@@ -3444,15 +3463,8 @@
+ 
+ 	uint32_t survey = 0;
+ 	if (PE_parse_boot_argn("p1_slpi", &survey, sizeof(survey))) {
+-		p1_sensor_edge = (survey>=2 && survey<=8) && p1_slpi_allowed();
+-		p1_ssc.enabled = survey>=3 && p1_sensor_edge;
+-		p1_rpc_enabled = survey>=4 && p1_sensor_edge;
+-		p1_files_enabled = survey>=5 && p1_sensor_edge;
+-		p1_motion_enabled = survey>=6 && p1_sensor_edge;
+-		p1_fusion_enabled = survey>=7 && p1_sensor_edge;
+-		p1_compass_enabled = survey==8 && p1_sensor_edge;
+-		p1_slpi_survey_start();
+-		return;
++		p1_only_sensor=!p1_sensor_configure(survey);
++		if (p1_only_sensor) return;
+ 	}
+ 	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
+ 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on < 1 || on > 11)) {
+@@ -3501,3 +3513,4 @@
+ 	}
+ 	printf("adsp: the system goes on starting\n");
+ }
++#endif /* P1_SENSOR_INSTANCE */
+--- a/kernel/bsd/dev/hakios.sound.c
++++ b/kernel/bsd/dev/hakios.sound.c
+@@ -79,6 +79,7 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/systm.h>
+ #include <sys/hakios.audio.h>
++#include "p1-dsp-pair.h"
+ #include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -1590,6 +1591,7 @@
+ 			hakios_audio_set_sink("raphael TFA9874 media (limited software volume)", ios_sink);
+ 			say("P1mono: TFA9874 slot=0 pre_guard_mix=1/2+1/2\n");
+ 			say("sound: raphael iOS media sink connected, software attenuation %u eighths dB; no automatic tones\n", below);
++			p1_sensor_audio_ready(space.on && !space.passed,space.match,space.context);
+ 			lck_mtx_unlock(&sound_lock);
+ 			watch_raphael();
+ 			thread_terminate(current_thread());

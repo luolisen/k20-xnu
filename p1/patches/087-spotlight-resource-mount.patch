@@ -1,0 +1,22 @@
+--- a/components/persistence/init.c
++++ b/components/persistence/init.c
+@@ -1591,6 +1591,19 @@
+ 			    "Bluetooth and built-in audio HAL directory mounted from RAM");
+ 		}
+ 	}
++#ifdef P1_SPOTLIGHT_BUNDLE
++    /* The resident System omits compiled ranking models. If the optional
++     * overlay exists, it contains all of the original framework resources
++     * plus the three matching model bundles from the same iOS build. */
++    {
++        struct stat info;
++        const char *path = "/System/Library/PrivateFrameworks/SpotlightServices.framework";
++        if (stat(in_image("/SpotlightServices.framework/Info.plist"), &info) == 0) {
++            int ok = bind_dir(in_image("/SpotlightServices.framework"), path);
++            check(ok, "SpotlightServices read-only resources mounted from RAM");
++        }
++    }
++#endif
+ 	show_system();
+ 
+     if (!mount_writable()) {

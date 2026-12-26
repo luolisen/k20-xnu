@@ -1,0 +1,20 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -3221,9 +3221,16 @@
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+ 	}
+-	for (const char *c = pi.cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
++	/* Runtime mailboxes change the prefix length. Never boot a partial argument,
++	 * especially the name of the writable volume at the end of the line. */
++	for (const char *c = pi.cmdline; *c; c++) {
++		if (n >= sizeof(ba->commandLine) - 1) {
++			print("P1 boot: command line too long, refusing truncated arguments\n");
++			return 0;
++		}
+ 		ba->commandLine[n++] = *c;
+ 	}
++	ba->commandLine[n] = 0;
+ 
+ 	/* --- device tree ---------------------------------------------------- */
+ 	const struct platform *plat = PLAT;

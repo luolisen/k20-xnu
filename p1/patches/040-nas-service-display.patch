@@ -1,0 +1,61 @@
+--- a/userland/src/inject_sb.c
++++ b/userland/src/inject_sb.c
+@@ -300,42 +300,15 @@
+ 		say("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
+ 		    item, data, (void *)sim, getter, setter, up, registered, bars, dbm);
+ 	}
+-	/*
+-	 * Force the signal item on. iOS hides it unless its own cellular stack (CommCenter, which is
+-	 * not here) says there is service, so the bars never appear on their own. The kernel knows
+-	 * the modem's state, so once it is up the item is shown here with the kernel's bars; when the
+-	 * kernel has a reading but zero bars (a brief "no signal" sample, or a reading just after
+-	 * registration) at least one bar is forced so the icon is visibly present rather than empty.
+-	 * modem_bars_off=1 (as a sysctl) is not honoured; set kern.hakios.cellular_up=0 to hide it.
+-	 */
+-	/*
+-	 * The kernel's NAS state alternates between two reports -- "registered, signal not read" and
+-	 * "not registered, -86 dBm" -- so at the moments it says registered the dBm reads 0. The last
+-	 * real reading (within a minute) stands in for it.
+-	 */
+-	{
+-		static int last_dbm;
+-		static time_t last_dbm_at;
+-		time_t now = time(NULL);
+-
+-		if (dbm < 0) {
+-			last_dbm = dbm;
+-			last_dbm_at = now;
+-		} else if (last_dbm < 0 && now - last_dbm_at < 60) {
+-			dbm = last_dbm;
+-		}
++	/* Only NAS registration and an in-range live sample may supply bars.
++	 * Leave the original no-service/searching UI alone. A working QRTR
++	 * transport by itself says nothing about cellular coverage. */
++	if (up != 1 || registered != 1 || bars < 0 || bars > 4) {
++		cellular_last_bars = -2;
++		return;
+ 	}
+ 	shown = bars;
+-	if (shown <= 0 && dbm < 0) {
+-		shown = dbm >= -95 ? 4 : dbm >= -105 ? 3 : dbm >= -115 ? 2 : 1;   /* derive from dBm when bars is 0 */
+-	}
+-	if (shown <= 0 && (up > 0 || registered > 0)) {
+-		shown = 1;                      /* up but no reading yet: still show the icon */
+-	}
+-	if (shown > 5) {
+-		shown = 5;
+-	}
+-	if ((up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
++	if (setter != NULL && data != NULL) {
+ 		BLOCK_CALL(setter, void (*)(void *, void *, int), data, shown);
+ 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+ 		if (shown != cellular_last_bars) {
+@@ -404,7 +377,7 @@
+ 	bool cellular = name != NULL && strstr(name, "Cellular") != NULL;
+ 	long wanted = mode;
+ 
+-	if (cellular && mode < 8 && !(said_modes & (1u << mode))) {
++	if (cellular && mode >= 0 && mode < 8 && !(said_modes & (1u << mode))) {
+ 		said_modes |= 1u << mode;
+ 		say("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
+ 	}

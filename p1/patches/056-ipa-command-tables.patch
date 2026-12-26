@@ -1,0 +1,357 @@
+--- a/kernel/bsd/dev/hakios.ipa.c
++++ b/kernel/bsd/dev/hakios.ipa.c
+@@ -54,19 +54,12 @@
+ 
+ /* ---- the registers ---------------------------------------------------------------------------- */
+ 
+-/*
+- * Where the IPA and the GSI are. These are the values of the first phone (POCO X5 Pro, SM7325),
+- * which another Qualcomm phone overrides from its own device tree: the "reg" of the node whose
+- * compatible is "qcom,ipa" (reg-names "ipa-base" and "gsi-base"), passed as boot-args soc_ipa_base
+- * and soc_gsi_base (tools/soc-args.py reads them off the phone's fdt). The IPA driver has one
+- * execution environment's worth of GSI registers mapped, from the inter-EE masks to the scratch.
+- */
+-#define IPA_REGS_PHYS_DEFAULT   0x01e40000ull
++/* MiCode 663db50e and verified Raphael DT. The platform owner maps IPA
++ * registers and SRAM. Do not accept an override of this device's MMIO. */
+ #define GSI_PHYS_DEFAULT        0x01e04000ull
+ #define IPA_REGS_SIZE           0x1000
+ #include "hakios.raphael-gsi-regs.h"
+ 
+-static uint64_t ipa_regs_phys = IPA_REGS_PHYS_DEFAULT, gsi_phys = GSI_PHYS_DEFAULT;
+ static vm_offset_t ipa_regs, gsi_regs;         /* gsi_regs maps gsi_phys + GSI_FROM */
+ 
+ static inline uint32_t
+@@ -374,13 +367,52 @@
+ }
+ 
+ /* As Linux's ipa_endpoint_program() for IPA 4.1, with no checksum offload and no status. */
+-static void
++static struct {
++    uint32_t count;
++    struct {uint32_t reg,old;} saved[48];
++} p1_registers;
++static bool
++p1_endpoint_set(uint32_t reg,uint32_t value)
++{
++    unsigned i=p1_registers.count;
++    if ((reg&3u) || reg>=IPA_REGS_SIZE || i>=48u) return false;
++    for (unsigned n=0;n<i;n++) if (p1_registers.saved[n].reg==reg) return false;
++    uint32_t old=ipa_rd(reg);
++    if (old==~0u) return false;
++    p1_registers.saved[i].reg=reg;
++    p1_registers.saved[i].old=old;
++    p1_registers.count=i+1u;
++    ipa_wr(reg,value);
++    uint32_t got=ipa_rd(reg);
++    if (got!=value) {
++        hakios_tl("p1data: register mismatch offset=%#x wanted=%#x got=%#x\n",reg,value,got);
++        return false;
++    }
++    return true;
++}
++static bool
++p1_endpoint_restore(void)
++{
++    if (ready || prepared) return false;
++    while (p1_registers.count) {
++        unsigned i=p1_registers.count-1u;
++        uint32_t r=p1_registers.saved[i].reg,v=p1_registers.saved[i].old;
++        ipa_wr(r,v);
++        if (ipa_rd(r)!=v) {
++            hakios_tl("p1data: restoration mismatch offset=%#x\n",r);
++            return false;
++        }
++        p1_registers.count=i;
++    }
++    return true;
++}
++static bool
+ endpoint_program(const struct channel *ch)
+ {
+ 	uint32_t ep = ch->endpoint, value;
+ 
+-	ipa_wr(ENDP_INIT_CFG(ep), 0);                   /* no fragment or checksum offload */
+-	ipa_wr(ENDP_INIT_NAT(ep), 0);                   /* NAT bypassed */
++	if (!p1_endpoint_set(ENDP_INIT_CFG(ep), 0)) return false;                   /* no fragment or checksum offload */
++	if (ch->to_ipa && !p1_endpoint_set(ENDP_INIT_NAT(ep), 0)) return false;                   /* NAT bypassed */
+ 	value = 0;
+ 	if (ch->qmap) {
+ 		value = 4 /* HDR_LEN */ | 1u << 6 /* HDR_OFST_METADATA_VALID, at 0 */;
+@@ -389,7 +421,7 @@
+ 			value |= 1u << 7 /* HDR_OFST_METADATA */ | 1u << 19 /* HDR_OFST_PKT_SIZE_VALID */ | 2u << 20 /* HDR_OFST_PKT_SIZE */;
+ 		}
+ 	}
+-	ipa_wr(ENDP_INIT_HDR(ep), value);
++	if (!p1_endpoint_set(ENDP_INIT_HDR(ep), value)) return false;
+ 	value = 0;
+ 	if (ch->qmap) {
+ 		value = 1 /* HDR_ENDIANNESS: big */;
+@@ -397,12 +429,12 @@
+ 			value |= 1u << 1 /* HDR_TOTAL_LEN_OR_PAD_VALID (pad) */ | 1u << 3 /* HDR_PAYLOAD_LEN_INC_PADDING */;
+ 		}
+ 	}
+-	ipa_wr(ENDP_INIT_HDR_EXT(ep), value);
++	if (!p1_endpoint_set(ENDP_INIT_HDR_EXT(ep), value)) return false;
+ 	if (!ch->to_ipa) {
+-		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), ch->qmap ? 0xff000000 : 0);   /* the metadata's low byte, big-endian */
++		if (!p1_endpoint_set(ENDP_INIT_HDR_METADATA_MASK(ep), ch->qmap ? 0xff000000 : 0)) return false;   /* the metadata's low byte, big-endian */
+ 	} else {
+ 		/* the command endpoint moves its data to the LAN receive endpoint (DMA mode); the rest is basic */
+-		ipa_wr(ENDP_INIT_MODE(ep), ch->command ? 3 | (uint32_t)lan_rx.endpoint << 4 : 0);
++		if (!p1_endpoint_set(ENDP_INIT_MODE(ep), ch->command ? 3 | (uint32_t)lan_rx.endpoint << 4 : 0)) return false;
+ 	}
+ 	if (!ch->to_ipa && ch->aggregate) {
+ 		value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | AGGR_TIME_TICKS << 10 |
+@@ -412,17 +444,18 @@
+ 	} else {
+ 		value = 0;
+ 	}
+-	ipa_wr(ENDP_INIT_AGGR(ep), value);
++	if (!p1_endpoint_set(ENDP_INIT_AGGR(ep), value)) return false;
+ 	if (!ch->to_ipa) {
+-		ipa_wr(ENDP_INIT_HOL_BLOCK_EN(ep), 0);  /* no head-of-line blocking drops */
++		if (!p1_endpoint_set(ENDP_INIT_HOL_BLOCK_EN(ep), 0)) return false;  /* no head-of-line blocking drops */
+ 	} else {
+-		ipa_wr(ENDP_INIT_DEAGGR(ep), 0);
+-	}
+-	ipa_wr(ENDP_INIT_RSRC_GRP(ep), 1);              /* resource group 1: UL/DL (the only one with limits) */
++		if (!p1_endpoint_set(ENDP_INIT_DEAGGR(ep), 0)) return false;
++	}
++	if (!p1_endpoint_set(ENDP_INIT_RSRC_GRP(ep), 1)) return false;              /* resource group 1: UL/DL (the only one with limits) */
+ 	if (ch->to_ipa) {
+-		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 0x804 /* IPA4.1 two-pass + replication DMA */);
+-	}
+-	ipa_wr(ENDP_STATUS(ep), 0);                     /* no status packets */
++		if (!p1_endpoint_set(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 0x804 /* IPA4.1 two-pass + replication DMA */)) return false;
++	}
++	if (!p1_endpoint_set(ENDP_STATUS(ep), 0)) return false;                     /* no status packets */
++    return true;
+ }
+ 
+ /* The TRE at `index` of the channel's ring, filled and written out; the doorbell is rung separately. */
+@@ -548,33 +581,19 @@
+ 			delay_for_interval(200, NSEC_PER_USEC);
+ 		}
+ 	}
+-	if (!waiting.done || command.errors) {
+-		((void)0);
+-		gsi_error(what);
+-		return false;
+-	}
+-	if (trace) {
+-		((void)0);
+-	}
+-	return true;
+-}
+-
+-/*
+- * The tables, as Linux's ipa_table_init() lays them out in one buffer: a "zero rule" (8 bytes of
+- * zero, which every table entry points at until somebody installs a rule), then the filter
+- * table's bitmap of the endpoints that filter (bit n+1 for endpoint n: 2, 5 and 8 -- our modem
+- * transmit endpoint and two of the modem's), then as many entries as the longest table (15: the
+- * route tables' size, 0x78 bytes), each the zero rule's address. The filter table is the bitmap
+- * and 3 entries from offset 8; a route table the 15 entries from offset 16.
+- *
+- * The IPA's local memory, in the layout the modem driver zeroed (Android's ipa_4_11_mem_part,
+- * the same offsets as Linux's ipa_mem_local_data for these): IPv4 filter hashed 0x288, not
+- * hashed 0x308, IPv6 0x388/0x408; IPv4 route 0x488/0x508, IPv6 0x588/0x608; the modem's and our
+- * headers 0x688, 0x140 bytes in all.
+- */
+-#define FILTERED_ENDPOINTS      ((1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 3) | (1ull << 6) | (1ull << 9))
+-#define FILTER_ENTRIES          7               /* the bitmap and one per filtering endpoint */
+-#define ROUTE_ENTRIES           15
++	bool ok=waiting.done && !command.errors && !gsi_rd(ERROR_LOG) && !(gsi_rd(CNTXT_GLOB_IRQ_STTS)&1);
++	hakios_tl("p1data: immediate op=%u done=%u code=%u events=%u ok=%u error=%#x\n",
++	    opcode,waiting.done,waiting.code,command.events,ok,gsi_rd(ERROR_LOG));
++	(void)what;
++	return ok;
++}
++
++/* ipa_init_ep_flt_bitmap() includes every support_flt client below
++ * IPA_CLIENT_MAX, including TEST3/4. ipahal puts the bitmap in bits 1.. .
++ * Each empty route points at a zero rule. The modem owns indices 0..7. */
++#define FILTERED_ENDPOINTS      0x3cfu
++#define FILTER_ENTRIES          9u
++#define ROUTE_ENTRIES           15u
+ 
+ static bool
+ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset, uint32_t offset)
+@@ -698,6 +717,7 @@
+ 		return false;
+ 	}
+ 	lck_mtx_lock(&ipa_lock);
++	if (!ready || !ch->started) {lck_mtx_unlock(&ipa_lock);return false;}
+ 	channel_events(ch, transmit_event, NULL);
+ 	if (!ready || !ch->started || ch->errors || ch->next - ch->done >= ch->slots - 1) {     /* one slot always left free: write==read means empty */
+ 		ch->dropped++;
+@@ -765,121 +785,9 @@
+ 
+ /* ---- setting up ---------------------------------------------------------------------------------- */
+ 
+-bool
+-hakios_ipa_data_setup(void)
+-{
+-	uint32_t status, shared;
+-	char line[256];
+-
+-	if (prepared) {
+-		return true;
+-	}
+-	{
+-		uint32_t off = 0;
+-
+-		if (PE_parse_boot_argn("modem_ipa_data_off", &off, sizeof(off)) && off != 0) {
+-			((void)0);
+-			return false;
+-		}
+-		PE_parse_boot_argn("modem_ipa_data_trace", &off, sizeof(off));
+-		trace = off != 0;
+-	}
+-	if (PAGE_SIZE != RECEIVE_BUFFER) {
+-		((void)0);
+-		return false;
+-	}
+-	if (ipa_regs == 0) {
+-		PE_parse_boot_argn("soc_ipa_base", &ipa_regs_phys, sizeof(ipa_regs_phys));
+-		PE_parse_boot_argn("soc_gsi_base", &gsi_phys, sizeof(gsi_phys));
+-		ipa_regs = ml_io_map(ipa_regs_phys, IPA_REGS_SIZE);
+-		gsi_regs = ml_io_map(gsi_phys + GSI_FROM, GSI_SIZE);
+-	}
+-	if (ipa_regs == 0 || gsi_regs == 0) {
+-		((void)0);
+-		return false;
+-	}
+-	status = gsi_rd(GSI_STATUS);
+-	shared = ipa_rd(IPA_SHARED_MEM_SIZE);
+-	mem_offset = 8 * (shared >> 16);
+-	if ((status & 1) == 0) {
+-		((void)0);
+-		return false;
+-	}
+-	if (!dma_page(&table) || !dma_page(&zero)) {
+-		((void)0);
+-		return false;
+-	}
+-	for (unsigned n = 0; n < 4; n++) {
+-		if (!channel_memory(channels[n])) {
+-			((void)0);
+-			return false;
+-		}
+-	}
+-	((void)0);
+-	gsi_interrupts_off();
+-	for (unsigned n = 0; n < 4; n++) {
+-		struct channel *ch = channels[n];
+-
+-		if (!channel_setup(ch)) {
+-			((void)0);
+-			return false;
+-		}
+-		endpoint_program(ch);
+-	}
+-	for (unsigned n = 0; n < 2; n++) {
+-		struct channel *ch = channels[n];
+-
+-		if (!gsi_command(ch, false, GSI_CH_START, CH_STATE_STARTED)) {
+-			((void)0);
+-			return false;
+-		}
+-		ch->started = true;
+-		if (!ch->to_ipa) {
+-			/* one short of the ring: the doorbell is the write pointer, and writing it level with
+-			 * the read pointer (base) would mean "empty", not "full" */
+-			for (uint32_t slot = 0; slot + 1 < ch->slots; slot++) {
+-				receive_post(ch, slot);
+-			}
+-			channel_doorbell(ch);
+-		}
+-	}
+-	if (!tables_setup()) {
+-		((void)0);
+-		return false;
+-	}
+-	prepared = true;
+-	ipa_wr(0x48, (uint32_t)lan_rx.endpoint<<1 | (uint32_t)lan_rx.endpoint<<17 | 1u<<24);
+-	hakios_ipa_status(line, sizeof(line));
+-	((void)0);
+-	return true;
+-}
+-
+-/* Two-phase setup: only command/LAN start before INIT_MODEM_DRIVER. */
+-bool raphael_ipa_data_start(void)
+-{
+-  if(!prepared)return false;
+-  if(ready)return true;
+-  for(unsigned n=2;n<4;n++) {
+-    struct channel *ch=channels[n];
+-    if(!gsi_command(ch,false,GSI_CH_START,CH_STATE_STARTED))return false;
+-    ch->started=true;
+-    if(!ch->to_ipa) {
+-      for(uint32_t slot=0;slot+1<ch->slots;slot++)receive_post(ch,slot);
+-      channel_doorbell(ch);
+-    }
+-  }
+-  ready=true;((void)0);return true;
+-}
+-void raphael_ipa_data_stop(void) {
+-  if(!prepared)return;
+-  lck_mtx_lock(&ipa_lock);
+-  ready=false;
+-  for(unsigned n=2;n<4;n++) {
+-    struct channel *ch=channels[n];
+-    if(ch->started && gsi_command(ch,false,GSI_CH_STOP,CH_STATE_STOPPED))ch->started=false;
+-  }
+-  lck_mtx_unlock(&ipa_lock);
+-}
++#define P1_IPA_BARRIER() __asm__ volatile ("dsb sy" ::: "memory")
++#include "p1-ipa-data.inc"
++
+ static void (*raphael_data_receiver)(uint32_t,const uint8_t *,uint32_t,uint32_t);
+ void raphael_modem_data_receiver(void (*receiver)(uint32_t,const uint8_t *,uint32_t,uint32_t)) {raphael_data_receiver=receiver;}
+ static void raphael_data_deliver(uint8_t mux,const uint8_t *packet,size_t length)
+--- a/kernel/bsd/dev/hakios.raphael-ipa-boot.h
++++ b/kernel/bsd/dev/hakios.raphael-ipa-boot.h
+@@ -8,6 +8,7 @@
+ #include <sys/hakios.ipa.h>
+ extern bool p1_gsi_probe(void);
+ extern bool p1_four_rings(void);
++extern bool p1_ipa_tables_probe(void);
+ extern bool raphael_ipa_data_start(void);
+ extern void raphael_ipa_data_stop(void);
+ extern void raphael_modem_data_poll(void);
+@@ -54,6 +55,23 @@
+ }
+ 
+ #include "hakios.raphael-ipa-platform.h"
++bool p1_ipa_healthy(void);
++bool p1_ipa_window(vm_offset_t *,vm_offset_t *);
++bool
++p1_ipa_healthy(void)
++{
++    return !leaving && ripa_data_gsi_ready();
++}
++bool
++p1_ipa_window(vm_offset_t *regs,vm_offset_t *sram)
++{
++    if (!regs || !sram || !p1_ipa_healthy() || !ripa_regs.base || !ripa_sram.base ||
++        ripa.restricted || ripa.shared_bytes!=RAPHAEL_IPA_END ||
++        ripa_regs.phys!=RAPHAEL_IPA_REG_BASE || ripa_sram.phys!=RAPHAEL_IPA_SRAM_BASE)
++        return false;
++    *regs=ripa_regs.base;*sram=ripa_sram.base;
++    return true;
++}
+ 
+ struct raphael_ipa_vote {
+     const char *name;uint32_t unit,width,domain,x,y,address,saved,requested;bool touched;
+@@ -215,8 +233,8 @@
+     if(PE_parse_boot_argn("p1_gsi",&test,sizeof(test)) && test){
+         raphael_ipa_stage=79;
+         tell("p1gsi: entry mode=%u test=%u ready=%u\n",mode,test,ripa_data_gsi_ready());
+-        if(mode!=5 || test>2 || !ripa_data_gsi_ready() ||
+-           !(test==1?p1_gsi_probe():p1_four_rings()) || !ripa_data_gsi_ready()){
++        if(mode!=5 || test>3 || !ripa_data_gsi_ready() ||
++           !(test==1?p1_gsi_probe():test==2?p1_four_rings():p1_ipa_tables_probe()) || !ripa_data_gsi_ready()){
+             ok=false;goto out;
+         }
+         raphael_ipa_stage=80;

@@ -1,0 +1,28 @@
+--- a/userland/src/inject_media.c
++++ b/userland/src/inject_media.c
+@@ -483,6 +483,9 @@
+  * there is one, keeps what was there (the vendor's: given as it is wherever there is one, and where
+  * there is none, ours only with the kernel's camera or flashlight).
+  */
++#ifdef P1_CAMERA_DRAIN
++#include "camera-drain.inc"
++#endif
+ static struct replacement {
+ 	const char *class_name, *selector;
+ 	uintptr_t expected;
+@@ -490,6 +493,15 @@
+ 	bool instance;                  /* an instance method, not a class method */
+ 	bool done;
+ } replacements[] = {
++#ifdef P1_CAMERA_DRAIN
++    { "BWGraph", "stop:", 0x1a1f1fb24UL, (IMP)p1_bw_graph_stop, &p1_orig_graph_stop, true, false },
++    { "BWAudioSourceNode", "stop:", 0x1a1f4dc70UL, (IMP)p1_bw_audio_stop, &p1_orig_audio_stop, true, false },
++    { "BWNodeOutput", "markEndOfLiveOutput", 0x1a1f1b6ccUL, (IMP)p1_bw_eod, &p1_orig_eod, true, false },
++    { "BWQuickTimeMovieFileSinkNode", "didReachEndOfDataForInput:", 0x1a1f46ef4UL, (IMP)p1_bw_movies, &p1_orig_mov_eod, true, false },
++    { "BWNodeInput", "liveFormat", 0x1a1f4e950UL, (IMP)p1_bw_in, &p1_orig_in_format, true, false },
++    { "BWNodeOutput", "liveFormat", 0x1a1eddec8UL, (IMP)p1_bw_out, &p1_orig_out_format, true, false },
++    { "BWSinkNode", "isActive", 0x1a202d924UL, (IMP)p1_bw_active, &p1_orig_active, true, false },
++#endif
+ 	{ "BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", 0x1a2115c0cUL,
+ 	  (IMP)prewarm_portrait_filter, NULL, false, false },
+ 	{ "BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendor", 0x1a1ef0d04UL,

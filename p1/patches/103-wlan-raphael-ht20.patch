@@ -1,0 +1,32 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -135,6 +135,7 @@
+  *                      (lx_80211.c); without, the link carries about a fifth; wifi=1 stands for it
+  *   wifi_wide=1        the channel as wide as the access point offers (40 or 80 MHz) instead of
+  *                      20 MHz; wifi=1 stands for it
++ *   wifi_24_ht20=1     keep just 2.4 GHz at HT20 (Raphael default with wifi=1)
+  *   wifi_lx_step=MS    the driver's start says each stub it comes to and waits MS there: for
+  *                      a run that ends without a word (follow it with XL_FOLLOW=2)
+  *   wifi_lx=1          step 15 is ath11k's own instead of the stand-in (hakios.lx.c), with
+@@ -367,6 +368,7 @@
+ 		return value;
+ 	}
+ 	if (whole && hakios_is_raphael() && !strcmp(name, "wifi_ask")) return 1;
++	if (whole && hakios_is_raphael() && !strcmp(name, "wifi_24_ht20")) return 1;
+ 	for (unsigned i = 0; whole && i < sizeof(stands_for) / sizeof(stands_for[0]); i++) {
+ 		if (strcmp(name, stands_for[i].name) == 0) {
+ 			return stands_for[i].value;
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -1863,6 +1863,11 @@
+ 	def->width = NL80211_CHAN_WIDTH_20;
+ 	def->center_freq1 = primary->center_freq;
+ 	radio->width = 20;
++	/* Raphael WCN3990: the same ch11 peer repeatedly timed out during
++	 * open-system authentication at HT40- but accepted HT20. Keep the
++	 * primary, HT, both receive chains and normal 5 GHz width selection.
++	 * station_abilities() and request_elements() both use radio->width. */
++	if (primary->band == NL80211_BAND_2GHZ && lx_os_option("wifi_24_ht20")) return;
+ 	if (!lx_os_option("wifi_wide") || ht == NULL || ht[1] < 22 || !band->ht_cap.ht_supported ||
+ 	    !(band->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) || !(ht[3] & 4)) {
+ 		return;

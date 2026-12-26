@@ -1,0 +1,138 @@
+diff --git a/kernel/bsd/dev/hakios.net.c b/kernel/bsd/dev/hakios.net.c
+index 5714d38..44157d8 100644
+--- a/kernel/bsd/dev/hakios.net.c
++++ b/kernel/bsd/dev/hakios.net.c
+@@ -31,6 +31,8 @@
+ #include <sys/kpi_mbuf.h>
+ #include <sys/proc.h>
+ #include <sys/hakios.net.h>
++#include <sys/hakios.input.h>
++#include "p1-packet.h"
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
+ 
+@@ -51,6 +53,29 @@ struct net_if {
+ 	} count;
+ };
+ static struct net_if net_ifs[HAKIOS_NET_UNITS];
++extern void hakios_tl(const char *format, ...) __printflike(1, 2);
++static uint32_t p1_wifi_detail;
++static uint32_t p1_counts[2][P1_PACKET_KINDS];
++
++static inline void
++p1_account(unsigned incoming, const uint8_t *f, size_t have, size_t length)
++{
++	enum p1_packet_kind k = p1_packet_class(f, have, length);
++	__atomic_fetch_add(&p1_counts[incoming][k], 1u, __ATOMIC_RELAXED);
++}
++
++static void
++p1_totals(unsigned incoming)
++{
++	uint32_t v[P1_PACKET_KINDS];
++	for (unsigned i = 0; i < P1_PACKET_KINDS; i++) {
++		v[i] = __atomic_load_n(&p1_counts[incoming][i], __ATOMIC_RELAXED);
++	}
++	hakios_tl("P1ip: rx=%u arp=%u/%u dhcp=%u dns=%u syn=%u sa=%u rst=%u data=%u u443=%u err=%u nd=%u other=%u\n",
++	    incoming, v[P1_ARP_REQUEST], v[P1_ARP_REPLY], v[P1_DHCP], v[P1_DNS],
++	    v[P1_HTTPS_SYN], v[P1_HTTPS_SYNACK], v[P1_HTTPS_RST], v[P1_HTTPS_DATA],
++	    v[P1_QUIC_PORT], v[P1_ICMP_ERROR], v[P1_NDP], v[P1_OTHER]);
++}
+ 
+ static inline struct net_if *
+ net_if_of(ifnet_t ifp)
+@@ -154,6 +179,11 @@ net_output(ifnet_t ifp, mbuf_t packet)
+ 		lck_mtx_unlock(&n->tx_lock);
+ 	}
+ 	if (sent) {
++		if (p1_wifi_detail && !n->unit && n->link->wireless) {
++			uint8_t prefix[96];
++			size_t have = length < sizeof(prefix) ? length : sizeof(prefix);
++			if (!mbuf_copydata(packet, 0, have, prefix)) p1_account(0, prefix, have, length);
++		}
+ 		n->count.sent++;
+ 		n->count.sent_bytes += length;
+ 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+@@ -195,6 +225,7 @@ hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
+ 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
+ 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+ 	bpf_tap_in(n->ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
++	if (p1_wifi_detail && !unit && n->link->wireless) p1_account(1, frame, length, length);
+ 	n->count.received++;
+ 	n->count.received_bytes += length;
+ 	ifnet_input(n->ifp, packet, &stats);
+@@ -312,13 +343,20 @@ static void
+ net_thread(void *parameter, __unused wait_result_t result)
+ {
+ 	struct net_if *n = parameter;
+-	uint64_t said = 0, total;
++	uint64_t said = 0, detailed = 0, total;
+ 	unsigned quiet = 0;
+ 
+ 	for (unsigned tick = 1;; tick++) {
+ 		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
+ 		/* about once a minute, if anything has moved since */
+ 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
++		if (p1_wifi_detail && !n->unit && n->link->wireless && tick % 512 == 0 && total != detailed) {
++			detailed = total;
++			p1_totals(0);
++			p1_totals(1);
++			hakios_tl("P1ip: up=%u sent=%llu received=%llu dropped=%llu/%llu\n", n->up, n->count.sent,
++			    n->count.received, n->count.dropped_out, n->count.dropped_in);
++		}
+ 		if (tick % 8192 == 0 && total != said) {
+ 			said = total;
+ 			printf("net: en%u so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
+@@ -422,6 +460,7 @@ hakios_net_attach(const struct hakios_net_link *link)
+ void
+ hakios_net_init(void)
+ {
++	if (hakios_is_raphael()) PE_parse_boot_argn("wifi_loud", &p1_wifi_detail, sizeof(p1_wifi_detail));
+ 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
+ 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
+ 	hakios_virtio_net_init();
+--- a/kernel/bsd/dev/hakios.apple80211.c
++++ b/kernel/bsd/dev/hakios.apple80211.c
+@@ -602,6 +602,8 @@
+ 	}
+ }
+ 
++extern void hakios_tl(const char *format, ...) __printflike(1, 2);
++
+ /* ---- events -------------------------------------------------------------------------------------------- */
+ 
+ static void
+@@ -646,6 +648,7 @@
+ 		lck_mtx_lock(&apple80211_lock);
+ 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+ 		lck_mtx_unlock(&apple80211_lock);
++		hakios_tl("P1wifi: join finished status=%d\n", status);
+ 		post(EVENT_ASSOC_DONE, NULL, 0);
+ 		break;
+ 	case HAKIOS_STA_LINK: {
+@@ -658,6 +661,7 @@
+ 			link.rssi = status == 1 ? state->bss.rssi : 0;
+ 			kfree_data(state, sizeof(*state));
+ 		}
++		hakios_tl("P1wifi: link status=%d rssi=%d\n", status, (int)link.rssi);
+ 		post(EVENT_SSID_CHANGED, NULL, 0);
+ 		post(EVENT_BSSID_CHANGED, NULL, 0);
+ 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
+@@ -678,7 +682,6 @@
+ 	unsigned times, answered;
+ 	int last_error;
+ } kinds[96];
+-extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+ static unsigned kind_count;
+ 
+ static void
+@@ -734,6 +737,9 @@
+ 	proc_selfname(who, sizeof(who));
+ 	error = is_set ? set(request, what, sizeof(what)) : get(request);
+ 	note(request, is_set, error);
++	if (is_set && (request->req_type == 20 || request->req_type == 22 || request->req_type == 29)) {
++		hakios_tl("P1wifi: request wifid=%u type=%d error=%d\n", !strcmp(who,"wifid"), request->req_type, error);
++	}
+ 	if (said < 800 && (request->req_type == 10 || request->req_type == 86 ||
+ 	    request->req_type == 19 || request->req_type == 27 || request->req_type == 20 ||
+ 	    (request->req_type == 11 && error != 0))) {

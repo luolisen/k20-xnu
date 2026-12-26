@@ -1,0 +1,75 @@
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -545,18 +545,15 @@
+  */
+ static thread_call_t loader_stop_call;
+ 
+-/* A temporary GNSS diagnostic can spend many minutes compositing. If
+- * the GPU vanishes under backboardd during a manual exit, a fresh process
+- * is spawned while the sensor service is trying to drain. Keep the GPU
+- * until halt_all_cpus(), exactly as in the local system's normal path.
+- * This workload has no persistent data volume or local power action. */
+-static bool p1_diagnostic_stopping;
++/* RAM GNSS diagnostics have no HFSX mount. Keep backboardd's GPU live
++ * while the remote processors drain, then return without a userspace
++ * shutdown. The normal mounted-volume shutdown above the check wins. */
+ static bool
+ p1_diagnostic_stop_allowed(void)
+ {
+     char volume[64]={0};
+     uint32_t requested=0,write=1,ufs=0,gnss=0,service=0,modem=1;
+-    return PE_parse_boot_argn("p1_quit",&requested,sizeof(requested)) && requested==1 &&
++    return PE_parse_boot_argn("p1_quit",&requested,sizeof(requested)) && requested==2 &&
+         !PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) &&
+         PE_parse_boot_argn("ufs_write",&write,sizeof(write)) && write==0 &&
+         PE_parse_boot_argn("ufs",&ufs,sizeof(ufs)) && ufs==2 &&
+@@ -572,18 +569,13 @@
+ {
+     char volume[64]={0};
+     uint32_t bus=0;
+-    bool diagnostic=__atomic_load_n(&p1_diagnostic_stopping,__ATOMIC_ACQUIRE);
+-    if(!diagnostic && (!PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) ||
+-        (strcmp(volume,"ufs_darwin_data") && strcmp(volume,"md2"))))return false;
++    if(!PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) ||
++        (strcmp(volume,"ufs_darwin_data") && strcmp(volume,"md2")))return false;
+     raphael_touch_stop();
+     hakios_raphael_front_stop();
+     hakios_wifi_stop();
+     hakios_adsp_stop();
+     hakios_mpss_stop();
+-    if (diagnostic) {
+-        printf("P1quit: drained=1 phase=1\n");
+-        return false; /* RAM loader uses the ordinary return code. */
+-    }
+     return !strcmp(volume,"ufs_darwin_data") &&
+         PE_parse_boot_argn("p1_bus",&bus,sizeof(bus)) && (bus==3 || bus==4);
+ }
+@@ -626,21 +618,19 @@
+ 		for (const char *c = banner; *c; c++) {
+ 			loader_log_putc(*c);
+ 		}
+-		if (p1_diagnostic_stop_allowed()) {
+-			loader_live.stop=0;
+-			__atomic_store_n(&p1_diagnostic_stopping,true,__ATOMIC_RELEASE);
+-			printf("P1quit: orderly=1 phase=0\n");
+-			int error=reboot_kernel(RB_HALT,NULL);
+-			printf("P1quit: error=%d phase=2\n",error);
+-			goto next_poll;
+-		}
++		bool late_gpu=p1_diagnostic_stop_allowed();
++		if (late_gpu) loader_log_puts("P1quit: deferred_gpu=1 phase=0\n");
+ 		raphael_touch_stop();
+ 		hakios_var_save_on_return();
+-		hakios_adreno_stop();
++		if (!late_gpu) hakios_adreno_stop();
+ 		hakios_raphael_front_stop();
+ 		hakios_wifi_stop();
+ 		hakios_adsp_stop();
+ 		hakios_mpss_stop();
++		if (late_gpu) {
++			loader_log_puts("P1quit: drained=1 phase=1\n");
++			hakios_adreno_stop();
++		}
+ 		loader_return();
+ 	}
+ next_poll:

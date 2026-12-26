@@ -1,0 +1,8 @@
+/redwood/bin/hello_dyn K20-P1-catalog
+/redwood/bin/radio-state &
+/redwood/bin/catalog path &
+/redwood/bin/rwtouch wait 82 swipe 0.5 0.995 0.50 0.35 290
+/redwood/bin/rwtouch wait 5
+/redwood/bin/catalog open
+/redwood/bin/rwtouch wait 55
+/redwood/bin/catalog storefront &

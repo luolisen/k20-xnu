@@ -1,0 +1,374 @@
+--- a/tools/check-camera-af-range.py
++++ b/tools/check-camera-af-range.py
+@@ -34,8 +34,9 @@
+  assert(c->a>=minimum&&c->a<=maximum);if(reject){reject=0;return -1;}position=c->a;moves++;return size;
+ }
+ #define write my_write
+-static float isp_focus_measure(const struct hakios_camera_frame *f,const uint8_t *raw,
+- float x,float y,float w,float h,float *level,int64_t *peak_sum){
++static float isp_focus_structure(const struct hakios_camera_frame *f,const uint8_t *raw,
++ float x,float y,float w,float h,float *level,int64_t *peak_sum,float *coherence){
++ if(coherence)*coherence=1;
+  *peak_sum=f->focus;
+  (void)f;(void)raw;(void)x;(void)y;(void)w;(void)h;*level=1;
+  float distance=(float)f->focus-(float)peak;
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -452,6 +452,7 @@
+ #endif
+ 
+ struct output {
++    struct isp_shadow_history shadow;
+ 	const char *    name;
+ 	CFDictionaryRef config;                 /* from VideoOutputConfigurations */
+ 	bool            enabled;
+@@ -1302,17 +1303,24 @@
+ 	uint64_t prepared = mach_absolute_time();
+ 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+ 	uint64_t rendered = mach_absolute_time();
++    if (!frame_isp.dark.strength || pf==PF_BGRA) out->shadow.seq=0;
+     if (trace && frame_isp.dark.strength>0 && !strcmp(out->name,"PrimaryScaler") &&
+         pf!=PF_BGRA && CVPixelBufferGetPlaneCount(pb)==2 &&
+         CVPixelBufferGetHeightOfPlane(pb,0)>=height && CVPixelBufferGetHeightOfPlane(pb,1)>=height/2) {
+         struct isp_shadow_sample q;
+         if (isp_dark_sample(&frame_isp,f,raw,CVPixelBufferGetBaseAddressOfPlane(pb,0),
+             CVPixelBufferGetBytesPerRowOfPlane(pb,0),CVPixelBufferGetBaseAddressOfPlane(pb,1),
+-            CVPixelBufferGetBytesPerRowOfPlane(pb,1),width,height,pf==PF_420V,&q))
++            CVPixelBufferGetBytesPerRowOfPlane(pb,1),width,height,pf==PF_420V,&q)) {
++            unsigned both,three;
++            bool comparable=isp_dark_repeat(&out->shadow,&q,f->sequence,width,height,pf==PF_420V,
++                frame_isp.turned,frame_isp.zoom,&both,&three);
+             say("P1dark: seq=%llu k=%u mix=%u n=%u y=%u/%u c=%u/%u hi=%u/%u max=%u/%u",
+                 (unsigned long long)f->sequence,(unsigned)frame_isp.dark.knee,
+                 (unsigned)(1000*frame_isp.dark.strength+.5f),q.pixels,q.y_sum[0],q.y_sum[1],
+                 q.chroma_abs[0],q.chroma_abs[1],q.above[0],q.above[1],q.maximum[0],q.maximum[1]);
++            say("P1repeat: seq=%llu comparable=%u two=%u three=%u",
++                (unsigned long long)f->sequence,comparable,both,three);
++        } else out->shadow.seq=0;
+     }
+ 	isp_preview_lsc_release(&frame_isp);
+ 	if (trace && lsc_cached) say("Raphael preview LSC cache: width=%u height=%u prepare=%.2f ms",
+@@ -1491,6 +1499,10 @@
+ 	unsigned        measured;
+ 	uint64_t        unlike_since, steady_since;
+ 	bool            warm_check;
++	bool            obscured, resume_sweep;
++	unsigned        clear_frames;
++	float           coherence;
++	uint64_t        scan_start;
+ 	bool            bounded_driver_ramp;
+ 	uint32_t        queued_dac;       /* next deterministic command already accepted, not yet scored */
+ 	bool            serial_search;    /* lost a companion exposure: serialize this search */
+@@ -1595,7 +1607,8 @@
+ 	}
+ 	/* Measure this frame even while the motor is moving. Only feed the
+ 	 * search when its lens epoch matches the actual exposure. */
+-	sharpness = isp_focus_measure(f, raw, window[0], window[1], window[2], window[3], &level, &af->frame_peak);
++	sharpness = isp_focus_structure(f, raw, window[0], window[1], window[2], window[3],
++	    &level, &af->frame_peak, position_feedback ? &af->coherence : NULL);
+ 	/* Raphael reports the lens position effective for this completed RAW.
+ 	 * Prefetched older frames must not be scored at the newly requested DAC.
+ 	 * Its two-frame hardware epoch replaces a further arbitrary frame wait. */
+@@ -1603,6 +1616,43 @@
+ 	if (position_feedback) {
+ 		if (f->sequence && f->sequence <= af->last_sequence) return;
+ 		af->last_sequence = f->sequence;
++		/* A covered lens at maximum gain produced high normalized variance
++		 * even with no scene. Never use that variance to score a position.
++		 * Drain an accepted move by its actual exposure epoch. A tap can
++		 * finish while held, with AFStable false, so a new tap is accepted. */
++		bool raw10 = f->format == 1 && f->black == 64 && f->width == 4000 &&
++		    f->height == 3000 && f->stride == 5008;
++		bool empty = raw10 && (level <= 0 || (level < 4.5f &&
++		    af->coherence < (af->obscured ? 0.18f : 0.095f)));
++		if (empty || (af->obscured && (locked || ++af->clear_frames < 2))) {
++			if (!af->obscured || af->now) {
++				if (af->queued_dac) af->at = af->target = af->queued_dac;
++				af->resume_sweep = af->resume_sweep || af->sweep || af->state == AF_SWEEP;
++				af->queued_dac = 0;
++				af->sum_sharpness = af->sum_level = 0;
++				af->measured = af->steps = 0;
++				af->unlike_since = af->steady_since = 0;
++				af->warm_check = af->sweep = af->now = false;
++				af->state = AF_WATCH;
++				af->sharpness = 0;
++				af->obscured = true;
++				say("P1af: hold seq=%llu dac=%u level=%.3f coh=%.4f",
++				    (unsigned long long)f->sequence, af->at, level, af->coherence);
++			}
++			if (empty || locked) af->clear_frames = 0;
++			return;
++		}
++		if (af->obscured) {
++			if (f->focus != af->at) return;
++			af->obscured = false;
++			af->clear_frames = 0;
++			af->state = AF_STEADY;
++			af->sweep = af->resume_sweep;
++			af->resume_sweep = false;
++			af->now = true;
++			say("P1af: resume seq=%llu dac=%u level=%.3f coh=%.4f",
++			    (unsigned long long)f->sequence, af->at, level, af->coherence);
++		}
+ 		if (af->queued_dac && f->focus == af->queued_dac) {
+ 			/* Missed the second exposure. Return and remeasure both;
+ 			 * never average two DACs or complete at the advanced lens. */
+@@ -1633,6 +1683,9 @@
+ 	level = af->sum_level / af->measured;
+ 	af->sum_sharpness = af->sum_level = 0;
+ 	af->measured = 0;
++	if (position_feedback && f->format == 1 && (af->state >= AF_CLIMB || af->now || f->sequence % 60 == 0))
++		say("P1af: score seq=%llu state=%d dac=%u level=%.3f coh=%.4f sharp=%.6f lock=%u",
++		    (unsigned long long)f->sequence, af->state, af->at, level, af->coherence, sharpness, locked);
+ 	if (position_feedback && af->warm_check) {
+ 		af->warm_check = false;
+ 		/* Validate the remembered position against this scene before reuse. */
+@@ -1648,8 +1701,9 @@
+ 	}
+ 	switch (af->state) {
+ 	case AF_WATCH:
+-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
+-		    level < af->level * 1.4f)) {
++		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f &&
++		    (!position_feedback || sharpness < af->sharpness * 1.85f) &&
++		    level > af->level * 0.7f && level < af->level * 1.4f)) {
+ 			af->unlike = 0;
+ 			af->unlike_since = 0;
+ 			return;
+@@ -1680,6 +1734,7 @@
+ 			return;
+ 		}
+ 		af->now = false;
++		af->scan_start = f->time;
+ 		if (af->sweep) {
+ 			af->sweep = false;
+ 			af->state = AF_SWEEP;
+@@ -1764,8 +1819,13 @@
+ 		af->unlike = 0;
+ 		af->unlike_since = af->steady_since = 0;
+ 		if (position_feedback) {
+-			raphael_saved_focus = af->at;
+-			raphael_saved_sharpness = sharpness; raphael_saved_level = level;
++			if (sharpness > 0) {
++				raphael_saved_focus = af->at;
++				raphael_saved_sharpness = sharpness; raphael_saved_level = level;
++			}
++			say("P1af: settle seq=%llu dac=%u moves=%u score=%.6f best=%.6f duration=%.2f",
++			    (unsigned long long)f->sequence, af->at, af->steps, sharpness, af->best_sharpness,
++			    camera_interval_ms(af->scan_start, f->time));
+ 		}
+ #ifdef P1_CAMERA_GESTURES
+ 		if (position_feedback)
+@@ -2060,9 +2120,13 @@
+ 			/* (whatever it was doing: at once, from the next frame) */
+ 			af.state = AF_STEADY;
+ 			af.now = true;
+-			af.sweep = !rear_warm_starting;
++			/* Only explicit taps require an endpoint sweep. Repeated
++			 * continuous-mode requests start at the confirmed DAC. */
++			af.sweep = !rear_warm_starting && (control.one_shot || !af.bounded_driver_ramp);
+ 		}
+ 		af_frame(device, &af, f, raw, control.af_window, control.af_locked);
++		if (!front && af.bounded_driver_ramp && isp.dark.strength>0)
++			isp_dark_preserve(&isp, af.coherence);
+ 		if (rear_warm_starting && af.state == AF_WATCH && af.sharpness > 0)
+ 			rear_warm_starting = false;
+ 		uint64_t controlled = mach_absolute_time();
+@@ -2248,7 +2312,10 @@
+ 	}
+ 	s->running = true;
+ 	s->frames = 0;
+-	for (int i = 0; i < OUTPUTS; i++) s->out[i].delivered = 0;
++	for (int i = 0; i < OUTPUTS; i++) {
++		s->out[i].delivered = 0;
++		s->out[i].shadow.seq = 0;
++	}
+ 	say("stream: frames begin (format %d)", s->format_index);
+ 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
+ 		s->running = false;
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -65,14 +65,15 @@
+ }
+ 
+ float
+-isp_focus_measure(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level, int64_t *peak_sum)
++isp_focus_structure(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level, int64_t *peak_sum, float *coherence)
+ {
+ 	enum { BLOCK = 4, MAX_BLOCKS = 512 };
+ 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+ 	uint32_t cx0 = (uint32_t)(x0 * cells_w), cx1 = (uint32_t)(x1 * cells_w), cy0 = (uint32_t)(y0 * cells_h),
+ 	    cy1 = (uint32_t)(y1 * cells_h);
+ 	float above[MAX_BLOCKS], here[MAX_BLOCKS];
+-	double steps = 0, sum = 0;
++	float diff_above[MAX_BLOCKS], diff_here[MAX_BLOCKS];
++	double steps = 0, mismatch = 0, sum = 0;
+ 	uint32_t blocks_w, rows = 0, n = 0;
+ 	/* AF measures green only; decode its two values directly. This is exactly
+ 	 * the same integer sum as cell()+discarding red/blue, without unpacking
+@@ -91,7 +92,7 @@
+ 	 */
+ 	for (uint32_t by = cy0; by + BLOCK <= cy1; by += BLOCK, rows++) {
+ 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
+-			uint32_t g = 0;
++			uint32_t a_sum = 0, b_sum = 0;
+ 
+ 			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
+ 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+@@ -101,20 +102,25 @@
+ 					unsigned tx = (cx & 1u) * 2u + top_green, bottom_x = tx ^ 1u;
+ 					int ga = (a[tx] << 2 | (a[4] >> (tx * 2) & 3)) - 64;
+ 					int gb = (b[bottom_x] << 2 | (b[4] >> (bottom_x * 2) & 3)) - 64;
+-					g += (ga > 0 ? (uint32_t)ga : 0) + (gb > 0 ? (uint32_t)gb : 0);
++					a_sum += ga > 0 ? (uint32_t)ga : 0;
++					b_sum += gb > 0 ? (uint32_t)gb : 0;
+ 				}
+ 			}
+-			here[bx] = g / (2.0f * BLOCK * BLOCK);
++			here[bx] = (a_sum + b_sum) / (2.0f * BLOCK * BLOCK);
++			diff_here[bx] = ((int)a_sum - (int)b_sum) / (2.0f * BLOCK * BLOCK);
+ 			sum += here[bx];
+ 			n++;
+ 			if (bx > 0) {
+ 				steps += (here[bx] - here[bx - 1]) * (here[bx] - here[bx - 1]);
++				mismatch += (diff_here[bx] - diff_here[bx - 1]) * (diff_here[bx] - diff_here[bx - 1]);
+ 			}
+ 			if (rows > 0) {
+ 				steps += (here[bx] - above[bx]) * (here[bx] - above[bx]);
++				mismatch += (diff_here[bx] - diff_above[bx]) * (diff_here[bx] - diff_above[bx]);
+ 			}
+ 		}
+ 		memcpy(above, here, sizeof(float) * blocks_w);
++		memcpy(diff_above, diff_here, sizeof(float) * blocks_w);
+ 	}
+ 	double mean = n ? sum / n : 0;
+ 
+@@ -125,7 +131,22 @@
+ 	 * block means. Report the corresponding unnormalised sum of squared
+ 	 * differences in units of a 32-sample green sum. No second RAW pass. */
+ 	if (peak_sum != NULL) *peak_sum = (int64_t)(steps * (2 * BLOCK * BLOCK) * (2 * BLOCK * BLOCK));
++	/* For adjacent block gradients A and B from the two green sites,
++	 * ((A+B)/2)^2 - ((A-B)/2)^2 = A*B. Uncorrelated noise cancels in
++	 * expectation. Keep the original energy for the metadata and callers
++	 * that did not request the AF estimator. */
++	if (coherence) {
++		double total = steps + mismatch;
++		steps = fmax(0., steps - mismatch);
++		*coherence = total > 0 ? (float)(steps / total) : 0;
++	}
+ 	return mean > 0 ? (float)(steps / n / (mean * mean)) : 0;
++}
++
++float
++isp_focus_measure(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level, int64_t *peak_sum)
++{
++	return isp_focus_structure(f, raw, x0, y0, x1, y1, level, peak_sum, NULL);
+ }
+ 
+ float
+@@ -447,16 +468,28 @@
+     if (f->sensor!=1 || f->format!=1 || f->black!=64 || f->width!=4000 || f->height!=3000 ||
+         f->stride!=5008 || !f->gain_max || f->gain!=f->gain_max || s->cells<1024) return;
+     double mean=fmax(s->mean[1], fmax(s->mean[0],s->mean[2]));
+-    if (!isfinite(mean) || mean<0 || mean>=5.0) return;
++    if (!isfinite(mean) || mean<0 || mean>=2.0) return;
+     unsigned q=0,tail=0;
+     for (int i=15;i>=0;--i) {
+         tail+=s->green_delta[i];
+         if (tail>s->cells/1000) { q=(unsigned)i; break; }
+     }
+     if (!q) return;
+-    float w=(float)fmin(1.0,(5.0-mean)/3.75);
++    /* Stop suppressing at 2 DN. At 1.6 DN real transition frames
++     * already carried scene signal while the initial curve was near 100%. */
++    float w=(float)fmin(1.0,(2.0-mean)/0.75);
+     isp->dark.strength=w*w*(3.f-2.f*w);
+     isp->dark.knee=(float)(q>8?9:q+1);
++}
++
++/* A dark region with edges common to both Bayer green planes deserves
++ * the existing preview lift. Leave AE and the RAW focus input untouched. */
++void
++isp_dark_preserve(struct isp *isp, float coherence)
++{
++    if (!isfinite(coherence)) { isp->dark.strength=0; return; }
++    float x=fminf(1.f,fmaxf(0.f,(coherence-.075f)/.175f));
++    isp->dark.strength*=1.f-x*x*(3.f-2.f*x);
+ }
+ 
+ /* Use a common scale before colour amplification so coloured highlights
+@@ -903,6 +936,10 @@
+                     unsigned l=value>0?(unsigned)value:0;
+                     out->y_sum[j]+=l;
+                     out->above[j]+=l>16;
++                    if(j && l>16) {
++                        unsigned ix=out->pixels+k*w+x;
++                        out->above_mask[ix/64]|=UINT64_C(1)<<(ix%64);
++                    }
+                     if(l>out->maximum[j])out->maximum[j]=l;
+                 }
+             }
+@@ -911,6 +948,29 @@
+     }
+     free(scratch);
+     return true;
++}
++
++/* Per-stream bitmaps never leave the worker. Compare only uninterrupted
++ * observations of one output geometry and crop, at most 32 RAW frames apart. */
++bool
++isp_dark_repeat(struct isp_shadow_history *s, const struct isp_shadow_sample *q,
++    uint64_t seq, unsigned w, unsigned h, bool video, bool turned, float zoom,
++    unsigned *both, unsigned *three)
++{
++    *both=*three=0;
++    if(!seq || !w || (w&1) || w>1920 || h<16 || h>1128 || (h&1) || q->pixels!=10*w ||
++        !isfinite(zoom) || zoom<1.f) { s->seq=0;return false; }
++    bool same=s->seq && seq>s->seq && seq-s->seq<=32 && s->w==w && s->h==h &&
++        s->video==video && s->turned==turned && s->zoom==zoom;
++    for(unsigned i=0;i<(q->pixels+63)/64;i++) {
++        uint64_t m=q->above_mask[i];
++        uint64_t tw=same ? s->prev[i]&m : 0;
++        *both+=(unsigned)__builtin_popcountll(tw);
++        *three+=(unsigned)__builtin_popcountll(tw&s->twice[i]);
++        s->twice[i]=tw;s->prev[i]=m;
++    }
++    s->w=w;s->h=h;s->video=video;s->turned=turned;s->zoom=zoom;s->seq=seq;
++    return same;
+ }
+ 
+ void
+--- a/userland/src/camera_isp.h
++++ b/userland/src/camera_isp.h
+@@ -101,9 +101,21 @@
+ 
+ void isp_init(struct isp *isp);
+ void isp_dark_update(struct isp *, const struct hakios_camera_frame *, const struct isp_stats *);
++enum { ISP_SHADOW_WORDS = (1920*10 + 63) / 64 };
+ struct isp_shadow_sample {
+     uint32_t pixels, y_sum[2], chroma_abs[2], above[2], maximum[2];
++    uint64_t above_mask[ISP_SHADOW_WORDS];
+ };
++struct isp_shadow_history {
++    uint64_t seq;
++    unsigned w, h;
++    bool video, turned;
++    float zoom;
++    uint64_t prev[ISP_SHADOW_WORDS], twice[ISP_SHADOW_WORDS];
++};
++void isp_dark_preserve(struct isp *, float coherence);
++bool isp_dark_repeat(struct isp_shadow_history *, const struct isp_shadow_sample *,
++    uint64_t, unsigned, unsigned, bool, bool, float, unsigned *, unsigned *);
+ bool isp_dark_sample(const struct isp *, const struct hakios_camera_frame *, const uint8_t *,
+                      const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint32_t, bool,
+                      struct isp_shadow_sample *);
+@@ -114,6 +126,9 @@
+  */
+ float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
+ float isp_focus_measure(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level, int64_t *peak_sum);
++/* Two green-site gradients from the same exposure. Coherence measures agreement,
++ * not the position or success of the lens. The metadata still uses the raw peak. */
++float isp_focus_structure(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level, int64_t *peak_sum, float *coherence);
+ /* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
+ void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
+ /* the exposure for the frames to come: true, and the command filled in, when it should change */

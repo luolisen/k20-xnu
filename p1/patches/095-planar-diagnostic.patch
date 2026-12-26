@@ -1,0 +1,39 @@
+--- a/userland/src/eagl.c
++++ b/userland/src/eagl.c
+@@ -774,6 +774,36 @@
+ 		return;
+ 	}
+ 	base = planar ? IOSurfaceGetBaseAddressOfPlane(surface, image->plane) : IOSurfaceGetBaseAddress(surface);
++#ifdef P1_STREAM_TEST
++	/* Aggregate zero counts only. Never retain a surface, output pixel values
++	 * or follow an unverified base, plane index, stride or allocation. */
++	if (planar && IOSurfaceGetPlaneCount(surface) == 2 && image->plane < 2 && base &&
++	    image->width > 0 && image->height > 0 && image->type == GL_UNSIGNED_BYTE &&
++	    pixel == 1U + image->plane && IOSurfaceGetBytesPerElementOfPlane(surface, image->plane) == pixel) {
++		static unsigned count[2], empty[2];
++		size_t w = (size_t)image->width, h = (size_t)image->height;
++		size_t alloc = IOSurfaceGetAllocSize(surface);
++		uintptr_t start = (uintptr_t)IOSurfaceGetBaseAddress(surface);
++		size_t offset = (uintptr_t)base - start;
++		if (start && offset < alloc && row && w <= row / pixel &&
++		    w <= IOSurfaceGetWidthOfPlane(surface, image->plane) &&
++		    h <= IOSurfaceGetHeightOfPlane(surface, image->plane) &&
++		    h - 1 <= (alloc - offset) / row && w * pixel <= alloc - offset - (h - 1) * row) {
++			unsigned zero[2] = {0,0}, plane = image->plane;
++			for (unsigned y = 0; y < 12; y++) for (unsigned x = 0; x < 16; x++) {
++				const uint8_t *p = base + ((2*y+1)*h/24)*row + ((2*x+1)*w/32)*pixel;
++				for (unsigned j = 0; j < pixel; j++) zero[j] += p[j] == 0;
++			}
++			unsigned sample = __atomic_add_fetch(&count[plane], 1, __ATOMIC_RELAXED);
++			bool blank = zero[0] == 192 || zero[1] == 192;
++			unsigned bad = __atomic_add_fetch(&empty[plane], (unsigned)blank, __ATOMIC_RELAXED);
++			if (sample <= 20 || sample % 120 == 0 || (blank && (bad <= 12 || bad % 60 == 0)))
++				say("P1plane: frame=%u pf=%08x p=%u wh=%zux%zu pitch=%zu offset=%zu seed=%u n=%u zero=%u/%u empty=%u\n",
++				    e->frames, (unsigned)IOSurfaceGetPixelFormat(surface), plane, w, h, row, offset,
++				    (unsigned)IOSurfaceGetSeed(surface), sample, zero[0], zero[1], bad);
++		}
++	}
++#endif
+ 	if ((image->invert || alpha_first) && (flipped = calloc(row, (size_t)image->height)) != NULL) {
+ 		for (GLsizei y = 0; y < image->height; y++) {
+ 			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);

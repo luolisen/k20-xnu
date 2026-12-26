@@ -1,0 +1,105 @@
+diff --git a/kernel/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/kernel/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 75742e4..116118d 100644
+--- a/kernel/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/kernel/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -627,7 +627,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
+ 	    fPanelWidth, fPanelHeight, fRowBytes);
+ 
+-	if (gRecSeconds != 0) {
++	if (gRecSeconds != 0 && gRecMegabytes > 0 && gRecMegabytes <= 1024) {
+ 		/* one piece of physical memory: the loader will send it over USB as it lies */
+ 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, (mach_vm_size_t) gRecMegabytes << 20, ~0ULL);
+@@ -674,13 +674,24 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
+ {
+ 	struct rec_header * header = (struct rec_header *) fRecBase;
+ 	uint64_t now = mach_absolute_time(), since_first, since_start = 0, frame_size;
+-	struct rec_frame * frame;
++	const uint32_t step = REC_STEP;
+ 	uint8_t * to;
+ 
+ 	if (fFirstFrame == 0) {
+ 		fFirstFrame = now;
+ 	}
+-	if (fRecBase == NULL || fRecDone || s->info.width < fWidth || s->info.height < fHeight) {
++	if (fRecBase == NULL || fRecDone || !s || !s->kpixels || s->info.width < fWidth || s->info.height < fHeight) {
++		return;
++	}
++	/* Check the actual last sampled pixel, not just the nominal dimensions.
++	 * IOSurface offsets and strides describe the allocation before pixels(). */
++	if (!header->width || !header->height || header->width != fWidth / step ||
++	    header->height != fHeight / step || s->info.planeCount || s->info.bytesPerElement != 4 ||
++	    s->info.offset > s->info.allocSize || s->info.bytesPerRow < (uint64_t)fWidth * 4 ||
++	    (uint64_t)((header->height - 1) * step + 1) * s->info.bytesPerRow +
++	    (uint64_t)((header->width - 1) * step + 2) * 4 > s->info.allocSize - s->info.offset) {
++		fRecDone = true;
++		IOLog("MiniIOMobileFramebuffer: recording rejected surface geometry\n");
+ 		return;
+ 	}
+ 	absolutetime_to_nanoseconds(now - fFirstFrame, &since_first);
+@@ -697,7 +708,12 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
+ 		    began / NSEC_PER_SEC, began / NSEC_PER_MSEC % 1000);
+ 	}
+ 	absolutetime_to_nanoseconds(now - fRecFirst, &since_start);
+-	frame_size = sizeof(*frame) + (uint64_t) header->width * header->height * 3;
++	frame_size = sizeof(struct rec_frame) + (uint64_t) header->width * header->height * 3;
++	if (fRecSize < sizeof(*header) || frame_size > fRecSize - sizeof(*header) ||
++	    fRecUsed < sizeof(*header) || fRecUsed > fRecSize) {
++		fRecDone = true;
++		return;
++	}
+ 	if (since_start > (uint64_t) gRecSeconds * NSEC_PER_SEC || (fRecUsed + frame_size > fRecSize && !gRecRing)) {
+ 		fRecDone = true;
+ 		IOLog("MiniIOMobileFramebuffer: recording finished: %u frames, %llu MB\n", header->frames, fRecUsed >> 20);
+@@ -708,18 +724,19 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
+ 		fRecUsed = sizeof(*header);
+ 		fRecWrapped = true;
+ 	}
+-	frame = (struct rec_frame *) (fRecBase + fRecUsed);
+-	frame->nanoseconds = since_start;
+-	to = (uint8_t *) (frame + 1);
++	/* RWREC003 is tightly packed. Its next timestamp need not be aligned.
++	 * Byte stores are also valid for an uncached mapping on arm64. */
++	volatile uint8_t * stamp = fRecBase + fRecUsed;
++	for (unsigned i = 0; i < sizeof(since_start); ++i)
++		stamp[i] = (uint8_t)(since_start >> (i * 8));
++	to = fRecBase + fRecUsed + sizeof(struct rec_frame);
+ 	for (uint32_t y = 0; y < header->height; y++) {
+-		const uint32_t * from = (const uint32_t *) (s->pixels() + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
+-
++		const uint8_t * from = s->pixels() + (size_t)(y * step + 1) * s->info.bytesPerRow;
+ 		for (uint32_t x = 0; x < header->width; x++) {
+-			uint32_t pixel = from[x * REC_STEP + 1];        /* B G R A in memory */
+-
+-			*to++ = (uint8_t) (pixel >> 16);
+-			*to++ = (uint8_t) (pixel >> 8);
+-			*to++ = (uint8_t) pixel;
++			const uint8_t *pixel = from + (size_t)(x * step + 1) * 4;
++			*to++ = pixel[2];
++			*to++ = pixel[1];
++			*to++ = pixel[0];
+ 		}
+ 	}
+ 	fRecUsed += frame_size;
+@@ -1452,6 +1469,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		fBase = (uint8_t *)vinfo.v_baseaddr;
+ 	}
+ 	IOLockUnlock(gScanoutLock);
++	drawn = mach_absolute_time();
++	/* The producer can reuse this surface as soon as fSwapCompleted advances. */
++	if (recorded != NULL && fRecBase != NULL && !fRecDone) record(recorded);
+ 	/* Release the surface only after the complete frame has reached scanout. */
+ 	IOLockLock(fSwapLock);
+ 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+@@ -1461,10 +1481,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+ 	IOLockUnlock(fSwapLock);
+ 
+-	drawn = mach_absolute_time();
+-	if (recorded != NULL) {
+-		record(recorded);
+-	}
+ 	fSwapsShown++;
+ 	if (gTouchLat) {
+ 		hakios_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),

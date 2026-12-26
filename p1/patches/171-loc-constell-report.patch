@@ -1,0 +1,13 @@
+--- a/kernel/bsd/dev/hakios.wifi.c
++++ b/kernel/bsd/dev/hakios.wifi.c
+@@ -5355,7 +5355,9 @@
+ static void p1_loc_stop(void)
+ {
+     if (!link_runs || current_thread()==link_thread_is || !hakios_wifi_option("p1_gnss")) return;
+-    for (unsigned i=0;i<500 && link_runs;i++) {
++    /* A pending request plus STOP, report unsubscribe and event clear
++     * may each consume the 1.5 second LOC acknowledgement window. */
++    for (unsigned i=0;i<700 && link_runs;i++) {
+         lck_mtx_lock(&qrtr_calling);
+         p1_loc.closing=true;
+         bool done=p1_loc.phase==LOC_DONE || p1_loc.phase==LOC_OFF;

@@ -1,0 +1,85 @@
+--- a/kernel/bsd/dev/hakios.sound.c
++++ b/kernel/bsd/dev/hakios.sound.c
+@@ -1181,6 +1181,42 @@
+ 	    db_text(t[5], hakios_guard_decibels(r.slow)));
+ }
+ 
++/* The handset's single TFA9874 enables the speaker sink on slot 0
++ * (TDMSPKE=1, TDMSPKS=0). The ASM/ADM and QUAT MI2S ports are stereo.
++ * Fold both channels BEFORE the speaker guard. A mono input is unchanged,
++ * and no weighted sum can exceed either input's peak. The feeder alone
++ * updates these aggregate counters. Never keep samples in the report. */
++static uint64_t raphael_distinct, raphael_different_slots;
++static uint32_t raphael_post_peak;
++
++static void
++raphael_fold(int16_t *samples, uint32_t frames)
++{
++	for (uint32_t i = 0; i < frames; i++) {
++		int32_t left = samples[2 * i], right = samples[2 * i + 1];
++		raphael_distinct += left != right;
++		int16_t mono = (int16_t)((left + right) / 2);
++		samples[2 * i] = mono;
++		samples[2 * i + 1] = mono;
++	}
++}
++
++static void
++raphael_limit(int16_t *samples, uint32_t frames, uint32_t factor)
++{
++	for (uint32_t i = 0; i < frames; ++i) {
++		for (unsigned ch = 0; ch < 2; ++ch) {
++			int32_t out = (int32_t)((int64_t)samples[2 * i + ch] * factor / (1ll << 30));
++			if (out > 4096) out = 4096;
++			if (out < -4096) out = -4096;
++			samples[2 * i + ch] = (int16_t)out;
++			uint32_t peak = (uint32_t)(out < 0 ? -out : out);
++			if (peak > raphael_post_peak) raphael_post_peak = peak;
++		}
++		raphael_different_slots += samples[2 * i] != samples[2 * i + 1];
++	}
++}
++
+ /* A period from the ring, the rest of it silence. */
+ static void
+ period_fill_ios(unsigned period)
+@@ -1199,17 +1235,10 @@
+ 	fed_frames += n;
+ 	silent_frames += PERIOD_FRAMES - n;
+ 	/* the guard, on every period, silence too: its filter and its averages go on (hakios.guard.c) */
++	bool raphael = hakios_is_raphael();
++	if (raphael) raphael_fold(samples, n);
+ 	hakios_guard_process(samples, PERIOD_FRAMES);
+-	if (hakios_is_raphael()) {
+-		uint32_t factor = raphael_pcm_gain;
+-		for (uint32_t i = 0; i < 2 * PERIOD_FRAMES; i++)
+-		{
+-			int32_t output = (int32_t)((int64_t)samples[i] * factor / (1ll << 30));
+-			if (output > 4096) output = 4096;
+-			if (output < -4096) output = -4096;
+-			samples[i] = (int16_t)output;
+-		}
+-	}
++	if (raphael) raphael_limit(samples, PERIOD_FRAMES, raphael_pcm_gain);
+ 	if (n != 0 && hakios_audio_recording_fed()) {
+ 		hakios_audio_record_fed(samples, n);
+ 	}
+@@ -1258,6 +1287,10 @@
+ 			}
+ 		}
+ 		sleep_ms(2);
++	}
++	if (hakios_is_raphael()) {
++		say("P1mono: frames=%llu distinct_in=%llu unequal_out=%llu protected_peak=%u below=%u\n",
++		    fed_frames, raphael_distinct, raphael_different_slots, raphael_post_peak, below);
+ 	}
+ 	say("sound: the feeder stops: %u periods written (%u could not be sent), %u given back (%u with an error), %u underflows; "
+ 	    "from iOS %llu frames came, %llu went to the DSP, %llu of silence filled in\n", sent, failed, written_done, write_errors,
+@@ -1555,6 +1588,7 @@
+ 		if (hakios_is_raphael()) {
+ 			raphael_pcm_gain = raphael_gain(0);
+ 			hakios_audio_set_sink("raphael TFA9874 media (limited software volume)", ios_sink);
++			say("P1mono: TFA9874 slot=0 pre_guard_mix=1/2+1/2\n");
+ 			say("sound: raphael iOS media sink connected, software attenuation %u eighths dB; no automatic tones\n", below);
+ 			lck_mtx_unlock(&sound_lock);
+ 			watch_raphael();

@@ -1,0 +1,13 @@
+--- a/userland/src/inject_media.c
++++ b/userland/src/inject_media.c
+@@ -595,6 +595,10 @@
+ 	if (camera) {
+ 		say("hakios: mediaserverd: the kernel has a camera (/dev/hakios-camera)\n");
+ 		register_hevc_encoder();
++#ifdef P1_CAMERA_AVC
++        extern void p1_register_avc(void);
++        if (p1_clock_profile()) p1_register_avc();
++#endif
+ 	}
+ 	_dyld_register_func_for_add_image(image_added);         /* also called for every image already there */
+ }

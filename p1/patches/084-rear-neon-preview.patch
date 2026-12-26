@@ -1,0 +1,190 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1280,6 +1280,10 @@
+ 	uint64_t began = mach_absolute_time();
+ 
+ 	bool lsc_cached = isp_preview_lsc_prepare(&frame_isp, f, width, height);
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++    if (out->rate_frames==0 && !strcmp(out->name,"PrimaryScaler"))
++        say("Raphael preview SIMD: width=%u height=%u ready=%u",width,height,isp_preview_vector_ready(&frame_isp));
++#endif
+ 	uint64_t prepared = mach_absolute_time();
+ 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+ 	uint64_t rendered = mach_absolute_time();
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -471,8 +471,118 @@
+ struct isp_preview_lsc {
+ 	uint32_t width, height;
+ 	struct isp_preview_column *column;
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++    struct p1_gather *gather; unsigned gather_bayer;
++#endif
+ 	float horizontal[]; /* grid row, output column, colour */
+ };
++
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++#include <arm_neon.h>
++/* Four adjacent preview pixels. Each 32-byte window stays entirely in
++ * one packed 4000-pixel row and contains both neighbours for each lane.
++ * Select the four Bayer channels in R, G0, G1, B order before blending. */
++struct p1_gather {
++    uint8x16_t msb[2], lsb[2];
++    int8x16_t shift[2];
++    float32x4_t blend;
++    uint32_t start;
++};
++static struct p1_gather *
++p1_prepare_gather(const struct isp *isp, const struct isp_preview_lsc *m, const struct hakios_camera_frame *f)
++{
++    if (f->sensor!=1 || f->width!=4000 || f->height!=3000 || f->stride!=5008 ||
++        m->width!=1504 || m->height!=1128 || f->bayer>3) return NULL;
++    uint32_t x0,y0,cw,ch;
++    crop(isp,f,m->width,m->height,&x0,&y0,&cw,&ch);
++    if (cw==m->width && ch==m->height) return NULL;
++    struct p1_gather *plan=malloc((m->width/4)*sizeof(*plan));
++    if (!plan) return NULL;
++    int r,b;
++    cell_places(f->bayer,&r,&b);
++    unsigned green=(r==0 || r==3)?1:0;
++    unsigned channels[4]={(unsigned)r,green,3-green,(unsigned)b};
++    for (unsigned x=0; x<m->width; x+=4) {
++        struct p1_gather *g=plan+x/4;
++        uint8_t hi[2][16],lo[2][16];
++        int8_t shift[2][16];
++        float blend[4];
++        g->start=(m->column[x].first>>1)*5;
++        /* RAW10 groups use five bytes per four sensor pixels. Never use
++         * the eight bytes of stride padding as image data. */
++        if (g->start>5000-32) g->start=5000-32;
++        for (unsigned i=0; i<4; ++i) {
++            const struct isp_preview_column *c=m->column+x+i;
++            blend[i]=c->blend;
++            for (unsigned w=0; w<2; ++w) {
++                unsigned v=w?c->second:c->first;
++                uint32_t group=(v>>1)*5;
++                if (v>=2000 || group<g->start || group-g->start>32-5) {free(plan);return NULL;}
++                for (unsigned ch=0; ch<4; ++ch) {
++                    unsigned index=ch*4+i, place=channels[ch];
++                    unsigned offset=group-g->start+(place/2)*32, lane=(v&1)*2+(place&1);
++                    hi[w][index]=(uint8_t)(offset+lane);
++                    lo[w][index]=(uint8_t)(offset+4);
++                    shift[w][index]=(int8_t)(-2*(int)lane);
++                }
++            }
++        }
++        g->blend=vld1q_f32(blend);
++        for(unsigned j=0;j<2;j++) {
++            g->msb[j]=vld1q_u8(hi[j]);g->lsb[j]=vld1q_u8(lo[j]);g->shift[j]=vld1q_s8(shift[j]);
++        }
++    }
++    return plan;
++}
++
++static inline float32x4x4_t
++p1_decode(uint8x16x4_t table,const struct p1_gather *g,unsigned which)
++{
++    uint8x16_t hi=vqtbl4q_u8(table,g->msb[which]);
++    uint8x16_t lo=vandq_u8(vshlq_u8(vqtbl4q_u8(table,g->lsb[which]),g->shift[which]),vdupq_n_u8(3));
++    uint16x8_t a=vqsubq_u16(vaddw_u8(vshll_n_u8(vget_low_u8(hi),2),vget_low_u8(lo)),vdupq_n_u16(64));
++    uint16x8_t b=vqsubq_u16(vaddw_u8(vshll_n_u8(vget_high_u8(hi),2),vget_high_u8(lo)),vdupq_n_u16(64));
++    float32x4x4_t p;
++    p.val[0]=vcvtq_f32_u32(vmovl_u16(vget_low_u16(a)));
++    p.val[1]=vcvtq_f32_u32(vmovl_u16(vget_high_u16(a)));
++    p.val[2]=vcvtq_f32_u32(vmovl_u16(vget_low_u16(b)));
++    p.val[3]=vcvtq_f32_u32(vmovl_u16(vget_high_u16(b)));
++    return p;
++}
++static inline uint16x4_t p1_curve_index(float32x4_t val)
++{
++    return vmin_u16(vqmovun_s32(vcvtq_s32_f32(val+vdupq_n_f32(0.5f))),vdup_n_u16(4095));
++}
++
++static void
++p1_render_neon(const struct isp_preview_lsc *map,const struct pipe *p,const uint8_t *top,
++               uint32_t stride,int iy,float ly,bool turn,uint8_t *rgb)
++{
++    const float *a=map->horizontal+(size_t)iy*map->width*3;
++    const float *b=a+map->width*3;
++    const unsigned width=map->width;
++    float32x4_t left=vdupq_n_f32(1-ly),right=vdupq_n_f32(ly);
++    for (uint32_t x=0;x<width;x+=4) {
++        const struct p1_gather *g=map->gather+(x>>2);
++        const uint8_t *base=top+g->start;
++        uint8x16x4_t table={{vld1q_u8(base),vld1q_u8(base+16),vld1q_u8(base+stride),vld1q_u8(base+stride+16)}};
++        float32x4x4_t l=p1_decode(table,g,0),r=p1_decode(table,g,1);
++        float32x4_t inv=vdupq_n_f32(1)-g->blend, v[4];
++        for(unsigned j=0;j<4;j++)v[j]=inv*l.val[j]+g->blend*r.val[j];
++        float32x4x3_t lo=vld3q_f32(a+3*x),hi=vld3q_f32(b+3*x);
++        float32x4_t red=v[0]*(lo.val[0]*left+hi.val[0]*right);
++        float32x4_t green=((v[1]+v[2])*0.5f)*(lo.val[1]*left+hi.val[1]*right);
++        float32x4_t blue=v[3]*(lo.val[2]*left+hi.val[2]*right);
++        uint16x4_t ix[3];
++        for(unsigned k=0;k<3;k++)
++            ix[k]=p1_curve_index(p->m[k][0]*red+p->m[k][1]*green+p->m[k][2]*blue);
++        for(unsigned i=0;i<4;i++) {
++            unsigned pos=turn ? width-1-(x+i) : x+i;
++            rgb[pos*3]=p->gamma[ix[0][i]];rgb[pos*3+1]=p->gamma[ix[1][i]];rgb[pos*3+2]=p->gamma[ix[2][i]];
++        }
++    }
++}
++#endif
+ 
+ bool
+ isp_preview_lsc_prepare(struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height)
+@@ -510,6 +620,9 @@
+ 			    grid[ix] * (1 - fraction) + grid[ix + 1] * fraction;
+ 		}
+ 	}
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++    map->gather=p1_prepare_gather(isp,map,f); map->gather_bayer=f->bayer;
++#endif
+ 	isp->preview_lsc = map;
+ 	return true;
+ }
+@@ -517,8 +630,19 @@
+ void
+ isp_preview_lsc_release(struct isp *isp)
+ {
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++    if (isp->preview_lsc) free(isp->preview_lsc->gather);
++#endif
+ 	free(isp->preview_lsc); isp->preview_lsc = NULL;
+ }
++
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++bool
++isp_preview_vector_ready(const struct isp *isp)
++{
++    return isp->preview_lsc && isp->preview_lsc->gather;
++}
++#endif
+ 
+ static inline void
+ preview_lsc_at(const struct isp_preview_lsc *map, uint32_t x, int iy, float fy, float gains[3])
+@@ -564,6 +688,13 @@
+ 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+ 		float gains[3] = { 1, 1, 1 };
+ 
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++        if (map && map->gather && map->gather_bayer==f->bayer && isp->lsc.on && width==1504 && height==1128 &&
++            f->sensor==1 && f->width==4000 && f->height==3000 && f->stride==5008) {
++            p1_render_neon(map,&p,top,f->stride,iy,ly,isp->turned,rgb);
++            return;
++        }
++#endif
+ 		for (uint32_t x = 0; x < width; x++) {
+ 			float tx, c[3] = { 0, 0, 0 };
+ 			uint32_t cx0, cx1;
+--- a/userland/src/camera_isp.h
++++ b/userland/src/camera_isp.h
+@@ -90,6 +90,9 @@
+ 
+ bool isp_preview_lsc_prepare(struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height);
+ void isp_preview_lsc_release(struct isp *isp);
++#if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++bool isp_preview_vector_ready(const struct isp *isp);
++#endif
+ 
+ void isp_init(struct isp *isp);
+ /*

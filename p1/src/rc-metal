@@ -1,0 +1,4 @@
+/redwood/bin/hello_dyn P1-Metal-ready
+/redwood/bin/rwtouch wait 64
+/redwood/bin/m2vtest /redwood/lib/libvulkan_freedreno.dylib /tmp/p1-m2v-cache /redwood/share/QuartzCore.metallib
+/redwood/bin/hello_dyn P1-Metal-return

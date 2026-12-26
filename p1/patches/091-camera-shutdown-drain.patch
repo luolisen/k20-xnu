@@ -1,0 +1,13 @@
+--- a/kernel/bsd/dev/hakios.raphael-front-preview.h
++++ b/kernel/bsd/dev/hakios.raphael-front-preview.h
+@@ -89,5 +89,10 @@
+ void
+ hakios_raphael_front_stop(void)
+ {
++    /* This entry is only for an orderly loader exit, never cdev close.
++     * Wake pending rear reads with ECANCELED before the switch/close path
++     * can report EIO. A latched camera fault still takes priority. The
++     * regular close path below also drains the front sensor and motor. */
++    hakios_camera_stop();
+     raphael_front_close();
+ }

@@ -1,0 +1,52 @@
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -1031,6 +1031,10 @@
+ 	}
+ }
+ 
++#ifdef P1_VIDEO_COMPARE
++#include "p1-video-compare.inc"
++#endif
++
+ static CVPixelBufferRef
+ output_buffer(struct output *out)
+ {
+@@ -1280,12 +1284,20 @@
+ 	struct isp frame_isp = *isp;
+ 	frame_isp.preview = strcmp(out->name, "StillImage") != 0;
+ 	struct render_job job = { &frame_isp, f, raw, pb, pf, width, height, pieces, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
++#ifdef P1_VIDEO_COMPARE
++    if (!strcmp(out->name,"PrimaryScaler")) p1_video_compare(&frame_isp,f,raw,out->rate_frames);
++#endif
+ 	uint64_t began = mach_absolute_time();
+ 
+ 	bool lsc_cached = isp_preview_lsc_prepare(&frame_isp, f, width, height);
+ #if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
+     if (out->rate_frames==0 && !strcmp(out->name,"PrimaryScaler"))
+         say("Raphael preview SIMD: width=%u height=%u ready=%u",width,height,isp_preview_vector_ready(&frame_isp));
++#ifdef P1_VIDEO_NEON
++    if (trace && width==1920 && height==1080 && !strcmp(out->name,"PrimaryScaler"))
++        say("Raphael 1080p preview: frame=%llu vector=%u", (unsigned long long)out->rate_frames+1,
++            isp_preview_vector_ready(&frame_isp));
++#endif
+ #endif
+ 	uint64_t prepared = mach_absolute_time();
+ 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -649,6 +649,15 @@
+ }
+ 
+ #if defined(P1_PREVIEW_NEON) && defined(__aarch64__)
++#ifdef P1_VIDEO_COMPARE
++void p1_preview_scalar_for_compare(struct isp *isp)
++{
++    if (isp->preview_lsc) {
++        free(isp->preview_lsc->gather);
++        isp->preview_lsc->gather=NULL;
++    }
++}
++#endif
+ bool
+ isp_preview_vector_ready(const struct isp *isp)
+ {

@@ -1,0 +1,65 @@
+--- a/kernel/osfmk/arm64/loader_return.c
++++ b/kernel/osfmk/arm64/loader_return.c
+@@ -545,6 +545,26 @@
+  */
+ static thread_call_t loader_stop_call;
+ 
++/* A temporary GNSS diagnostic can spend many minutes compositing. If
++ * the GPU vanishes under backboardd during a manual exit, a fresh process
++ * is spawned while the sensor service is trying to drain. Keep the GPU
++ * until halt_all_cpus(), exactly as in the local system's normal path.
++ * This workload has no persistent data volume or local power action. */
++static bool p1_diagnostic_stopping;
++static bool
++p1_diagnostic_stop_allowed(void)
++{
++    char volume[64]={0};
++    uint32_t requested=0,write=1,ufs=0,gnss=0,service=0,modem=1;
++    return PE_parse_boot_argn("p1_quit",&requested,sizeof(requested)) && requested==1 &&
++        !PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) &&
++        PE_parse_boot_argn("ufs_write",&write,sizeof(write)) && write==0 &&
++        PE_parse_boot_argn("ufs",&ufs,sizeof(ufs)) && ufs==2 &&
++        PE_parse_boot_argn("modem",&modem,sizeof(modem)) && modem==0 &&
++        PE_parse_boot_argn("p1_gnss",&gnss,sizeof(gnss)) && gnss==2 &&
++        PE_parse_boot_argn("p1_slpi",&service,sizeof(service)) && service==10;
++}
++
+ /* Called once by the thread that won system_inshutdown, with all services
+  * still schedulable. Do not touch storage before sync and both unmounts. */
+ bool
+@@ -552,13 +572,18 @@
+ {
+     char volume[64]={0};
+     uint32_t bus=0;
+-    if(!PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) ||
+-        (strcmp(volume,"ufs_darwin_data") && strcmp(volume,"md2")))return false;
++    bool diagnostic=__atomic_load_n(&p1_diagnostic_stopping,__ATOMIC_ACQUIRE);
++    if(!diagnostic && (!PE_parse_boot_argn("var_hfs",volume,sizeof(volume)-1) ||
++        (strcmp(volume,"ufs_darwin_data") && strcmp(volume,"md2"))))return false;
+     raphael_touch_stop();
+     hakios_raphael_front_stop();
+     hakios_wifi_stop();
+     hakios_adsp_stop();
+     hakios_mpss_stop();
++    if (diagnostic) {
++        printf("P1quit: drained=1 phase=1\n");
++        return false; /* RAM loader uses the ordinary return code. */
++    }
+     return !strcmp(volume,"ufs_darwin_data") &&
+         PE_parse_boot_argn("p1_bus",&bus,sizeof(bus)) && (bus==3 || bus==4);
+ }
+@@ -600,6 +625,14 @@
+ 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
+ 		for (const char *c = banner; *c; c++) {
+ 			loader_log_putc(*c);
++		}
++		if (p1_diagnostic_stop_allowed()) {
++			loader_live.stop=0;
++			__atomic_store_n(&p1_diagnostic_stopping,true,__ATOMIC_RELEASE);
++			printf("P1quit: orderly=1 phase=0\n");
++			int error=reboot_kernel(RB_HALT,NULL);
++			printf("P1quit: error=%d phase=2\n",error);
++			goto next_poll;
+ 		}
+ 		raphael_touch_stop();
+ 		hakios_var_save_on_return();

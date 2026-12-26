@@ -1,0 +1,21 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -364,6 +364,10 @@
+ 	    t.year < 2024 || t.year > 2099 || t.month < 1 || t.month > 12) {
+ 		return 0;
+ 	}
++    static const unsigned month_days[12]={31,28,31,30,31,30,31,31,30,31,30,31};
++    if (!t.day || t.day>month_days[t.month-1]+(t.month==2 && t.year%4==0) ||
++        t.hour>23 || t.minute>59 || t.second>59 ||
++        (t.timezone!=0x7ff && (t.timezone < -1440 || t.timezone > 1440))) return 0;
+ 	days = (uint64_t)(t.year - 1970) * 365 + (t.year - 1969) / 4 + before_month[t.month - 1] + (t.day - 1);
+ 	if (t.month > 2 && t.year % 4 == 0) {
+ 		days++;
+@@ -3180,6 +3184,7 @@
+ 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
+ 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
+ 	uint64_t epoch = firmware_epoch();
++	print("P1 clock: UEFI epoch=%d\n", epoch);
+ 	if (epoch != 0) {
+ 		dt_prop_u64(&w, "boot-epoch", epoch);
+ 	}
